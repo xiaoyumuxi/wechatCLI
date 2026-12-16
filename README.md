@@ -120,7 +120,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | .venv/bin/python -m 
 ### ChatLab 同步运行说明
 
 1. **开启 ChatLab API**：ChatLab 桌面端打开「设置 → ChatLab API」，开启本地服务（默认 `127.0.0.1:3110`）。CLI 会自动读取 `~/.chatlab/settings/api-server.json` 里的端口和 Token，不把 Token 写进游标文件。
-2. **首次全量 + 手动增量**：在项目根目录运行 `.venv/bin/python -m wechatauto chatlab sync`。首次会导入全部会话；之后每次只推送新消息。单会话同步用 `--chat <会话名/wxid/群号>`，需要忽略游标重推全量用 `--full`（由 ChatLab 按 `platformMessageId` 去重）。
+2. **首次全量 + 手动增量**：在项目根目录运行 `.venv/bin/python -m wechatauto chatlab sync`。首次会导入全部会话；之后每次只推送新消息。多账号用 `--account <账号目录名>` 指定，单会话同步用 `--chat <会话名/wxid/群号>`，需要忽略游标重推全量用 `--full`（由 ChatLab 按 `platformMessageId` 去重）。
 3. **查看状态**：`.venv/bin/python -m wechatauto chatlab status` 查看 API 版本、ChatLab 会话数、已记录游标数。
 4. **每日定时同步**：已安装 LaunchAgent `com.wechatauto.chatlab-sync`，每天 `05:00` 执行 `chatlab sync`。改时间用 `.venv/bin/python -m wechatauto chatlab schedule --install --time 06:30`，卸载用 `... chatlab schedule --uninstall`。
 5. **查看日志 / 排查**：日志在 `~/Library/Logs/wechatauto-chatlab-sync.log`；任务配置在 `~/Library/LaunchAgents/com.wechatauto.chatlab-sync.plist`，可用 `launchctl print gui/$(id -u)/com.wechatauto.chatlab-sync` 查看状态。API 未启动时同步会尝试 `open -a ChatLab` 并等待服务就绪。
@@ -130,6 +130,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | .venv/bin/python -m 
 - `chatlab sync` 通过 ChatLab Push 导入协议 `/api/v1/imports/:sessionId` 分批推送，每批 5000 条；`platformMessageId` 由微信 `server_id`（缺失时用 `local:<timestamp>:<local_id>`）生成，重跑由 ChatLab 去重。游标保存在 `~/Library/Application Support/wechatauto-macos/chatlab_sync.json`。
 - 已由文件导入且同名同类型的微信会话会被沿用（消息数一致时直接从当前最大 `sort_seq` 续跑），不会产生重复会话；孤儿 `Msg_<md5>` 群聊表会从消息内容反推 `@chatroom` 后正常导入。
 - 日常增量按 `sort_seq` 游标只取新消息；同一秒的多条消息不会被批次拆开，提交一批才推进游标，中断后可安全续跑。
+- 多账号隔离：微信账号密钥按目录分别保存在 `~/Library/Application Support/wechatauto_keys/<账号目录>.json`，每个账号首次登录提取一次；状态文件会记录 `legacy_account`，历史首账号沿用 `wechat_<username>` 会话 ID 与裸键，其他账号使用 `wechat_<账号目录>_<username>` 和 `<账号目录>::<username>` 状态键，避免共同好友/群聊跨账号串会话。日常定时任务同步当前最近活跃账号；也可手动 `chatlab sync --account <账号目录>`。
 - macOS TCC 不允许 LaunchAgent 直接运行 Python 读取微信容器；安装定时任务时会生成一次性 runner（`~/.local/bin/wechatauto-chatlab-sync`），由已获完全磁盘访问权限的 Ghostty 以 1×1 透明窗口执行后自动关闭。没有 Ghostty 时回退为直接运行 Python，届时需把 `.venv/bin/python` 加入「完全磁盘访问权限」。
 
 不带子命令时进入交互菜单（中文别名也支持：`体检` / `会话` / `消息` / `导出` / `图片` / `朋友圈` / `监听`）。
@@ -180,7 +181,7 @@ media.download_media(username, local_id=123, save_dir="/tmp/out")
 ## 测试
 
 ```bash
-+# Python：93 个离线测试
+# Python：94 个离线测试
 .venv/bin/python -m unittest discover -s tests -v
 
 # Go/Viva UI：RPC 客户端、分页缓存、无头渲染测试

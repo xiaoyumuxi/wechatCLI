@@ -294,6 +294,33 @@ class TestStreamingAndSync(unittest.TestCase):
             self.assertEqual(summary3["scanned"], 0)
             self.assertEqual(len(client.imports), 3)
 
+    def test_second_account_keeps_sessions_and_state_isolated(self):
+        db1 = _FakeDB()
+        self._seed(db1)
+        client = _FakeClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "state.json")
+            chatlab.sync(db1, client, state_path=state_path,
+                         launch_chatlab=False)
+            db2 = _FakeDB()
+            db2.account = "wxid_second_account_abcd"
+            self._seed(db2)
+            chatlab.sync(db2, client, state_path=state_path,
+                         launch_chatlab=False)
+            state = chatlab.load_state(state_path)
+            self.assertEqual(state["legacy_account"], db1.account)
+            old = state["chats"]["room@chatroom"]
+            new = state["chats"][
+                "wxid_second_account_abcd::room@chatroom"]
+            self.assertEqual(old["session_id"], "wechat_room@chatroom")
+            self.assertEqual(
+                new["session_id"],
+                "wechat_wxid_second_account_abcd_room@chatroom")
+            self.assertEqual(new["account"],
+                             "wxid_second_account_abcd")
+            self.assertEqual(len(client.imports), 2)
+            self.assertEqual(len(client.imports[1][1]["messages"]), 4)
+
     def test_adopt_existing_file_import_session(self):
         db = _FakeDB()
         self._seed(db)

@@ -42,10 +42,10 @@ def _die(msg, code=1):
     return code
 
 
-def _db():
+def _db(account=None):
     from wechatauto import WeChatDB
     try:
-        return WeChatDB()
+        return WeChatDB(account=account)
     except Exception as e:
         raise SystemExit(_die(
             "打不开微信本地库：%s: %s\n"
@@ -358,7 +358,7 @@ def cmd_chatlab(args):
         return _die("没有 ChatLab API Token：请在 ChatLab「设置 → "
                     "ChatLab API」开启服务（Token 在 %s）"
                     % chatlab.CHATLAB_CONFIG)
-    db = _db()
+    db = _db(getattr(args, "account", None))
     users = None
     if args.chat:
         user, _display = resolve_chat(db, args.chat)
@@ -454,6 +454,8 @@ def build_parser():
                    choices=["sync", "status", "schedule"],
                    help="sync=首次全量+增量（默认）；status=查看状态；"
                         "schedule=每日 LaunchAgent")
+    s.add_argument("--account",
+                   help="指定微信账号目录名（默认自动选最近活跃账号）")
     s.add_argument("--chat", help="只同步某个会话（名字/备注/wxid/群号）")
     s.add_argument("--full", action="store_true",
                    help="忽略已有游标重新全量推送（ChatLab 会去重）")

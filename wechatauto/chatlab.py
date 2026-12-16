@@ -33,6 +33,7 @@ import uuid
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 CHATLAB_FORMAT_VERSION = "0.0.2"
+STATE_VERSION = 2
 DEFAULT_PORT = 3110
 DEFAULT_BATCH_SIZE = 5000
 MAX_BODY_BYTES = 20 * 1024 * 1024
@@ -705,7 +706,7 @@ def load_state(path: str = STATE_PATH) -> dict:
             return data
     except (OSError, ValueError):
         pass
-    return {"version": 1, "chats": {}}
+    return {"version": STATE_VERSION, "chats": {}}
 
 
 def save_state(state: dict, path: str = STATE_PATH) -> None:
@@ -752,8 +753,35 @@ def chat_type_of(user: str) -> str:
     return "group" if user.endswith("@chatroom") else "private"
 
 
-def session_id_for(user: str) -> str:
+def session_id_for(user: str, account: Optional[str] = None,
+                   legacy_account: Optional[str] = None) -> str:
+    if account and legacy_account and account != legacy_account:
+        return "wechat_%s_%s" % (account, user)
     return "wechat_" + user
+
+
+def state_key_for(user: str, account: Optional[str],
+                  legacy_account: Optional[str]) -> str:
+    """v2 状态按账号隔离；历史首账号继续用裸 username 保持兼容。"""
+    if account and legacy_account and account != legacy_account:
+        return "%s::%s" % (account, user)
+    return user
+
+
+def ensure_legacy_account(state: dict, account: str) -> str:
+    """确定 v1 平铺状态属于哪个账号；新状态记录当前账号为首个账号。"""
+    legacy = state.get("legacy_account")
+    if legacy:
+        return str(legacy)
+    if not state.get("chats"):
+        legacy = account
+    else:
+        # 兼容升级前已存在平铺游标的旧状态：默认归到当时同步的账号。
+        # 调用方可通过 legacy_account 字段或环境变量显式指定。
+        legacy = os.environ.get("WECHATAUTO_CHATLAB_LEGACY_ACCOUNT") or account
+    state["legacy_account"] = legacy
+    state["version"] = STATE_VERSION
+    return str(legacy)
 
 
 def _session_meta(user: str, name: str, self_wxid: str) -> dict:
@@ -782,9 +810,13 @@ class Syncer:
         self.nick_map = db.nickname_map()
         self.self_info = db.get_self_info() or {}
         self.self_wxid = self.self_info.get("username") or ""
+        self.account = getattr(db, "account", "") or ""
+        self.legacy_account = ensure_legacy_account(self.state, self.account)
 
     def _save(self):
         self.state["updated_at"] = int(time.time())
+        self.state["version"] = STATE_VERSION
+        self.state.setdefault("legacy_account", self.legacy_account)
         save_state(self.state, self.state_path)
 
     def resolve_session(self, user: str, name: str, message_count: int,
@@ -793,7 +825,8 @@ class Syncer:
         """返回 ``(session_id, since_seq, 初始 state 项)``。"""
         typ = chat_type_of(user)
         chats = self.state.setdefault("chats", {})
-        entry = chats.get(user)
+        key = state_key_for(user, self.account, self.legacy_account)
+        entry = chats.get(key)
         existing_ids = {s.get("id") for s in existing_sessions}
         if entry and entry.get("session_id"):
             sid = entry["session_id"]
@@ -807,14 +840,17 @@ class Syncer:
             return sid, since, new_entry
 
         # 首次接管：如果 ChatLab 里已有同名同类型微信会话（例如之前文件导入的
-        # 「戈薇姐」），优先沿用它的 sessionId，避免出现重复会话。
-        candidates = [
-            s for s in existing_sessions
-            if s.get("platform") == "wechat" and s.get("name") == name
-            and s.get("type") == typ and s.get("id") not in claimed
-        ]
+        # 「戈薇姐」），仅历史首账号可沿用，避免把另一账号的同名会话混进来。
+        candidates = []
+        if self.account == self.legacy_account:
+            candidates = [
+                s for s in existing_sessions
+                if s.get("platform") == "wechat" and s.get("name") == name
+                and s.get("type") == typ and s.get("id") not in claimed
+            ]
         candidate = candidates[0] if len(candidates) == 1 else None
-        sid = candidate["id"] if candidate else session_id_for(user)
+        sid = candidate["id"] if candidate else session_id_for(
+            user, self.account, self.legacy_account)
         since = 0
         if candidate and not full and int(candidate.get("messageCount") or 0) == int(message_count):
             since = chat_max_sort_seq(self.db, user)
@@ -836,13 +872,15 @@ class Syncer:
                   full: bool = False) -> dict:
         typ = chat_type_of(user)
         is_group = typ == "group"
+        key = state_key_for(user, self.account, self.legacy_account)
         entry.update({
             "session_id": session_id,
             "name": name,
             "type": typ,
+            "account": self.account,
             "md5": hashlib.md5(user.encode("utf-8")).hexdigest(),
         })
-        self.state.setdefault("chats", {})[user] = entry
+        self.state.setdefault("chats", {})[key] = entry
         if since_seq and not full and int(entry.get("last_seq") or 0) != since_seq:
             entry["last_seq"] = since_seq
         self._save()
@@ -921,6 +959,7 @@ class Syncer:
         self._save()
         return {
             "user": user, "name": name, "session_id": session_id,
+            "account": self.account,
             "type": typ, "scan": total_scanned, "written": total_written,
             "duplicate": total_dup, "batches": batches,
             "since_seq": since_seq, "last_seq": entry.get("last_seq"),
@@ -936,6 +975,8 @@ def sync(db, client: ChatLabClient, users: Optional[List[str]] = None,
     status = client.wait_ready(launch=launch_chatlab)
     with SyncLock(state_path + ".lock"):
         state = load_state(state_path)
+        account = getattr(db, "account", "") or ""
+        legacy_account = ensure_legacy_account(state, account)
         existing_sessions = client.list_sessions()
         claimed = {c.get("session_id") for c in state.get("chats", {}).values()
                    if c.get("session_id")}
@@ -954,15 +995,26 @@ def sync(db, client: ChatLabClient, users: Optional[List[str]] = None,
                             c["name"] = db.get_nickname(real) or real
                         except Exception:
                             c["name"] = real
-        # 清理以前同步留下的 md5 占位游标与 0 条消息的空表。
+        # 清理以前同步留下的 md5 占位游标与 0 条消息的空表（仅当前账号命名空间）。
         current_users = {c["username"] for c in chats}
-        for u in list(state.get("chats", {})):
-            if u not in current_users and re.fullmatch(r"[0-9a-f]{32}", u):
-                state.get("chats", {}).pop(u, None)
+        prefix = "" if account == legacy_account else account + "::"
+        chats_state = state.get("chats", {})
+        for k in list(chats_state):
+            if prefix:
+                if not k.startswith(prefix):
+                    continue
+                user_part = k[len(prefix):]
+            else:
+                if "::" in k:
+                    continue
+                user_part = k
+            if user_part not in current_users and \
+                    re.fullmatch(r"[0-9a-f]{32}", user_part):
+                chats_state.pop(k, None)
         empty_users = {c["username"] for c in chats
                        if not (c.get("message_count") or 0)}
         for u in empty_users:
-            state.get("chats", {}).pop(u, None)
+            chats_state.pop(state_key_for(u, account, legacy_account), None)
         chats = [c for c in chats if (c.get("message_count") or 0) > 0]
         if users:
             wanted = set(users)
@@ -988,7 +1040,8 @@ def sync(db, client: ChatLabClient, users: Optional[List[str]] = None,
             except Exception as exc:
                 entry["last_error"] = "%s: %s" % (type(exc).__name__, exc)
                 entry["error_at"] = int(time.time())
-                syncer.state.setdefault("chats", {})[user] = entry
+                syncer.state.setdefault("chats", {})[
+                    state_key_for(user, account, legacy_account)] = entry
                 syncer._save()
                 raise
             res["index"] = i
