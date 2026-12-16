@@ -128,4 +128,4 @@ media.download_media(username, local_id=123, save_dir="/tmp/out")
 
 ## 致谢与许可
 
-本项目基于 `fanyuantaier/wechatauto-replica` 整理为 macOS 只读版；数据库解密与媒体格式研究沿用原项目。许可证：Apache-2.0（见 `LICENSE`）。
+本项目为 macOS 只读整理版；数据库解密与媒体格式研究来自上游开源项目（Apache-2.0）。许可证：Apache-2.0（见 `LICENSE`）。
