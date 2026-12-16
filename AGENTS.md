@@ -1,29 +1,24 @@
 # AGENTS.md
 
-Windows-only automation library for the **WeChat 4.x desktop client** (not web). Message APIs take **usernames** (`wxid_*` or `xxx@chatroom`), **never nicknames** — convert with `db.search_contact()` / `db.group_name_to_id()`.
+macOS-only **read-only** library for the **WeChat 4.x desktop client** (not web). Message APIs take **usernames** (`wxid_*` or `xxx@chatroom`), **never nicknames** — convert with `db.search_contact()` / `db.group_name_to_id()`.
+
+## Architecture
+- **Read path**: `db.py` (`WeChatDB`, `Listener`, `GroupMemberWatcher`) decrypts SQLCipher-4 DBs into `$TMPDIR/wechatauto_db/<account>/` and queries with `sqlite3`. `media.py` (`MediaDownloader`) decrypts local image/voice/video/file caches. `moment.py` (`MomentDB`) reads `sns.db`. `recall.py`, `auto_download.py`, `moment_observer.py` build on the read path.
+- **macOS keys**: `macos_keys.py` copies `WeChat.app` to a private temp dir, re-signs the copy with original entitlements + `get-task-allow`, launches it under LLDB, breaks on `CCKeyDerivationPBKDF`, verifies page-1 HMAC, deletes the copy and reopens the original. Installed app is never modified. Requires arm64 and normal WeChat quit first.
+- **Key files**: `~/Library/Application Support/wechatauto_keys/<account>.json` (`0600`, plaintext JSON map `rel -> hex`), overridable with `WECHATAUTO_KEYS_DIR`; explicit `keys_file=` / `master_key=` / `WECHATAUTO_KEYS_FILE` also supported.
+- **Platform**: macOS only. `wechatauto/__init__.py` is lazy (`__getattr__`). Removed Windows UI/send/UIA/Win32 modules by design.
 
 ## Running / verifying
-- No tests, no linter, no CI. Verification means running a demo against a **logged-in WeChat** desktop client; sending/GUI paths additionally need an **unlocked, visible desktop** — they cannot be exercised in a headless environment.
-- Install: `pip install -e .`; add `pypinyin` for the pinyin-IME text fallback (`winsdk`, `pyautogui`, `opencv-python`, `zstandard` are already required deps).
-- Run demos from the repo root as `python -m wechatauto.demo_media [chat] [--photos N]`, `python -m wechatauto.demo_moments_download [N] --out DIR`, etc. (all live in `wechatauto/demo_*.py`).
-- Key-extraction failures → run `python -m wechatauto.diagnose_keys` and paste output. Python must be **64-bit**; 32-bit Python cannot read Weixin.exe memory.
-
-## Architecture (two independent routes — don't mix them up)
-- **Read** = local SQLCipher-4 DB decryption: `db.py` (`WeChatDB`), `media.py` (`MediaDownloader`), `moment.py` `MomentDB`. DB keys live in Weixin.exe process memory and are extracted by a read-only scan, cached to `%TEMP%\wechatauto_db\<account>\keys.json`. First decrypt ≈6s, later runs are instant.
-- **Send / interact** = `guia.py` (coordinate + WinRT OCR, clipboard+Ctrl+V input) and `uia_driver.py` (hot-activates the Qt accessibility gate byte inside Weixin.dll to materialize the otherwise-hidden `mmui::*` UIA tree). `wx.py` `WeChat`/`Chat` dispatch between DB and GUI.
-- `wechatauto.wx.Listener` is a backwards-compat abstract stub; the real listener is `wechatauto.db.Listener` (per-chat worker threads, watermark advanced by `sort_seq`).
-- Moments: `MomentDB` reads `sns.db`; **posting Moments is deliberately dropped**; like/comment go through UIA only (`WeChat.Moment`, which is `None` without a hot-activated tree).
-- `real_sender_id` is a rowid into **the row's own shard** `Name2Id` table (`message_N.db`) — *not* `message_resource.db`'s `SenderName2Id`. The same number is a different person in another shard, and the local account's rowid differs per shard (measured 2 / 4 / 1). `db.py` resolves it per shard into `sender_username`; never compare the number against a constant (issue #34). Message type codes are in `db.MSG_TYPE_NAMES` (1 text, 3 image, 34 voice, 43 video, 47 emoji, 49 file).
-
-## State/cache files (the reset knob for "it worked yesterday")
-- `%TEMP%\wechatauto_db\<account>\keys.json` — extracted DB keys (auto re-extracted on re-login).
-- `%TEMP%\wechatauto_db\<account>\image_keys.json` — image AES key; transient in memory (only resident while an image is being viewed in WeChat), persisted once found.
-- `~/.wechatauto/layout-<machine>.json` — measured OCR layout ratios; delete it (or `WeChatGUI(calibrate=True)`) to force re-calibration after layout drift.
-- Delete `%TEMP%\wechatauto_db\<account>` decrypted `.db`/`.stamp` files to force a full key-scan + rebuild.
+- Install: `.venv/bin/python -m pip install -e .` (deps: Pillow, colorama, cryptography, imageio-ffmpeg, zstandard).
+- Offline tests: `.venv/bin/python -m unittest discover -s tests -v` (pure logic + media fixtures; no live WeChat needed).
+- Live read check: `.venv/bin/python -m wechatauto doctor` → expect `数据库密钥：N/N 个库可解密`; then `sessions` / `messages` / `moments`.
+- Live key extraction (quits/relaunches WeChat): `.venv/bin/python -m wechatauto.macos_keys` — verified 23/23 DBs on WeChat 4.2.1 arm64.
+- Reading the WeChat container needs Full Disk Access for the terminal/Python app (TCC). If `auto_detect_db_dir()` returns `None`, check that first.
+- `macos_keys.py` uses `/usr/bin/python3` + `PYTHONPATH=$(/usr/bin/lldb -P)`; it avoids importing the package so it works without the venv.
 
 ## Conventions
-- All module docstrings and comments are in **Chinese** (public API in English). Keep that style when editing.
-- From the changelog: don't re-add removed features (`desktop_available()` white-pixel check), keep deliberately-quirky fixes (frame-salt WAL filtering, `migrate\unspportmsg.db` skip, `zstandard` for long-text).
-- `guia.py` layout uses proportional `*_RATIO` constants in `_update_layout()` — never hardcode pixel offsets; when OCR breaks after a WeChat/DPI change, fix the ratios or re-run calibration, not the coords.
-- The decrypted-DB cache is `db.STAMP_VERSION`-gated: if you change WAL-merge or decryption logic, bump `STAMP_VERSION` and invalidate the cache, or stale caches cause `database disk image is malformed` infinite-loop bugs.
-- Version is kept in sync in three places: `pyproject.toml` `project.version`, `wechatauto/__init__.py` `__version__`, and the README/`README_pypi.md` headers (changelog is maintained inside the READMEs).
+- All module docstrings/comments are in **Chinese**; public API in English. Keep that style.
+- Decrypted-DB cache is gated by `db.STAMP_VERSION`: bump it when changing WAL merge/decryption logic.
+- `real_sender_id` is a rowid into the **row's own shard** `Name2Id` table, not `message_resource.db`; `db.py` resolves it per shard into `sender_username` (never compare the number against a constant).
+- Keep deliberately-quirky fixes from upstream: WAL frame-salt filtering, skip `migrate/*`, `zstandard` long-text decode.
+- Version is synced in `pyproject.toml` `project.version` and `wechatauto/__init__.py` `__version__` (currently `1.3.0.10`).

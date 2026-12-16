@@ -1,108 +1,71 @@
-"""wechatauto —— Windows版本微信客户端（非网页版）自动化。
+"""wechatauto —— macOS 微信 4.x 本地数据读取（只读）。
 
-基于 UIAutomation 技术驱动当前微信4.x客户端，可实现简单的发送、
-接收微信消息，编写简单的微信机器人。
+读路径：SQLCipher 数据库解密、消息/会话/联系人、媒体本地解密、朋友圈读取、
+Listener 监听、macOS 密钥提取（``wechatauto.macos_keys``）。
 """
 
 from __future__ import annotations
 
-from .wx import WeChat, Chat, Listener
+import importlib
+from typing import Any
+
 from .param import WxParam, WxResponse, PROJECT_NAME
 from .logger import wxlog
-from . import rhythm
-from .moment import Moment, MomentDB
-from .moment_observer import MomentObserver
-from .db import WeChatDB, GroupMemberWatcher, auto_detect_db_dir, list_accounts
-from .media import MediaDownloader
-from .auto_download import AutoFileDownloader
-from .recall import RecallGuard
-from .guia import (
-    WeChatGUI,
-    quick_send,
-    quick_send_file,
-    quick_send_image,
-    quick_reply,
-    WinInput,
-    ScreenOCR,
-)
-from .exceptions import (
-    NetWorkError,
-    WechatautoError,
-    WechatautoNoteLoadTimeoutError,
-    WechatautoUINotFoundError,
-    WechatautoNotLoggedInError,
-)
+from .exceptions import NetWorkError, WechatautoError
 from .utils.lock import LockManager, uilock
-from .msgs import (
-    Message,
-    BaseMessage,
-    HumanMessage,
-    TextMessage,
-    ImageMessage,
-    VideoMessage,
-    VoiceMessage,
-    FileMessage,
-    QuoteMessage,
-    LinkMessage,
-    LocationMessage,
-    PersonalCardMessage,
-    OtherMessage,
-    SystemMessage,
-    FriendMessage,
-    SelfMessage,
-    parse_msg,
-)
 
 __version__ = "1.3.0.10"
 
+# 导出名 -> (子模块, 属性名)；延迟到首次访问，避免 import wechatauto 拉起大模块。
+_LAZY_ATTRS = {
+    "WeChatDB": (".db", "WeChatDB"),
+    "GroupMemberWatcher": (".db", "GroupMemberWatcher"),
+    "Listener": (".db", "Listener"),
+    "auto_detect_db_dir": (".db", "auto_detect_db_dir"),
+    "list_accounts": (".db", "list_accounts"),
+    "MediaDownloader": (".media", "MediaDownloader"),
+    "AutoFileDownloader": (".auto_download", "AutoFileDownloader"),
+    "RecallGuard": (".recall", "RecallGuard"),
+    "MomentDB": (".moment", "MomentDB"),
+    "MomentComment": (".moment", "MomentComment"),
+    "MomentObserver": (".moment_observer", "MomentObserver"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError("module %r has no attribute %r" % (__name__, name))
+    mod_name, attr = target
+    mod = importlib.import_module(mod_name, __name__)
+    value = getattr(mod, attr)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY_ATTRS) | set(__all__))
+
+
 __all__ = [
-    "WeChat",
-    "Chat",
-    "Listener",
     "WeChatDB",
     "GroupMemberWatcher",
+    "Listener",
     "auto_detect_db_dir",
     "list_accounts",
     "MediaDownloader",
+    "AutoFileDownloader",
     "RecallGuard",
-    "WeChatGUI",
-    "quick_send",
-    "quick_send_file",
-    "quick_send_image",
-    "quick_reply",
-    "WinInput",
-    "ScreenOCR",
+    "MomentDB",
+    "MomentComment",
+    "MomentObserver",
     "WxParam",
     "WxResponse",
     "wxlog",
-    "Moment",
-    "MomentDB",
-    "MomentObserver",
-    "rhythm",
     "LockManager",
     "uilock",
     "WechatautoError",
     "NetWorkError",
-    "WechatautoUINotFoundError",
-    "WechatautoNoteLoadTimeoutError",
-    "WechatautoNotLoggedInError",
-    "Message",
-    "BaseMessage",
-    "HumanMessage",
-    "TextMessage",
-    "ImageMessage",
-    "VideoMessage",
-    "VoiceMessage",
-    "FileMessage",
-    "QuoteMessage",
-    "LinkMessage",
-    "LocationMessage",
-    "PersonalCardMessage",
-    "OtherMessage",
-    "SystemMessage",
-    "FriendMessage",
-    "SelfMessage",
-    "parse_msg",
     "PROJECT_NAME",
     "__version__",
 ]

@@ -11,6 +11,7 @@ dist/
 
 # Runtime logs
 wxauto_logs/
+wechatauto_logs/
 @AutomationLog.txt
 *.log
 

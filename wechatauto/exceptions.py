@@ -38,28 +38,7 @@ class NetWorkError(WechatautoError):
     default_message = "微信无法连接到网络"
 
 
-class WechatautoUINotFoundError(WechatautoError):
-    """当无法定位到指定 UI 控件时抛出。"""
-
-    default_message = "未找到目标 UI 控件"
-
-
-class WechatautoNoteLoadTimeoutError(WechatautoError):
-    """微信笔记加载超时异常。"""
-
-    default_message = "微信笔记加载超时"
-
-
-class WechatautoNotLoggedInError(WechatautoError):
-    """未找到已登录的微信窗口时抛出。"""
-
-    default_message = "未找到已登录的微信主窗口"
-
-
 __all__ = [
     "WechatautoError",
     "NetWorkError",
-    "WechatautoUINotFoundError",
-    "WechatautoNoteLoadTimeoutError",
-    "WechatautoNotLoggedInError",
 ]

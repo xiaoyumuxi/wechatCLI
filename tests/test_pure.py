@@ -4,8 +4,7 @@
 
     python -m unittest discover -s tests -v
 
-覆盖对象都是「输入→输出确定」的纯函数：密钥校验、内容格式化、
-AutomationId 容错匹配、点赞名单解析、节奏档位不变量。
+覆盖对象都是「输入→输出确定」的纯函数：密钥校验、内容格式化、密钥缓存封装。
 UI 驱动、DB 解密等需要真机/真库的部分不在本文件范围。
 """
 
@@ -28,8 +27,6 @@ from wechatauto.db import (  # noqa: E402
     _unprotect_key_cache,
     _verify_enc_key,
 )
-from wechatauto.uia_driver import _aid_hit  # noqa: E402
-from wechatauto import rhythm  # noqa: E402
 
 
 def _make_page1(key: bytes, salt: bytes, body_seed: int = 7) -> bytes:
@@ -68,12 +65,10 @@ class TestVerifyEncKey(unittest.TestCase):
         self.assertTrue(_verify_enc_key(self.KEY + self.SALT, self.page))
 
     def test_explicit_salt_overrides_header(self):
-        # 头部 salt 故意放垃圾，靠显式 salt 参数校验通过
         bad_header = bytearray(self.page)
         bad_header[0:16] = b"\x00" * 16
         self.assertTrue(_verify_enc_key(self.KEY, bytes(bad_header),
                                         salt=self.SALT))
-        # 显式 salt 长度不对 ⇒ 直接拒绝
         self.assertFalse(_verify_enc_key(self.KEY, self.page, salt=b"\x00" * 8))
 
     def test_short_page_rejected(self):
@@ -91,35 +86,11 @@ class TestProbableKey(unittest.TestCase):
         self.assertFalse(WeChatDB._probable_key(b"\x01" * 32))
 
 
-class TestAidHit(unittest.TestCase):
-    def test_exact(self):
-        self.assertTrue(_aid_hit("session_list", ["session_list"]))
-
-    def test_case_and_whitespace_insensitive(self):
-        self.assertTrue(_aid_hit("  Session_List  ", ["SESSION_LIST"]))
-
-    def test_dot_path_endswith(self):
-        self.assertTrue(_aid_hit("MainView.main_tabbar.session_list",
-                                 ["session_list"]))
-
-    def test_candidate_is_dot_segment(self):
-        # 方向：aid 为点分全路径，候选为其中一个短名段
-        self.assertTrue(_aid_hit("MainView.main_tabbar.extra", ["main_tabbar"]))
-
-    def test_no_hit(self):
-        self.assertFalse(_aid_hit("session_list", ["chat_input_field", "search_list"]))
-
-    def test_empty_inputs(self):
-        self.assertFalse(_aid_hit("", ["session_list"]))
-        self.assertFalse(_aid_hit("session_list", [None, ""]))
-
-
 class TestFriendlyContent(unittest.TestCase):
     def test_plain_utf8(self):
         self.assertEqual(WeChatDB._friendly_content("你好".encode(), "文本"), "你好")
 
     def test_image_md5_extracted(self):
-        # md5 提取只在 UTF-8 解码失败的二进制 blob 上进行（真实图片消息即如此）
         blob = b"\xff\xfe<msg><img md5=\"aabbccdd00112233445566778899eeff\"/>\x00"
         self.assertEqual(
             WeChatDB._friendly_content(blob, "图片"),
@@ -130,45 +101,14 @@ class TestFriendlyContent(unittest.TestCase):
                          "[语音]")
 
 
-class TestSplitLikeNames(unittest.TestCase):
-    def setUp(self):
-        from wechatauto import moment
-        self.moment = moment
-        self.sep = moment._lang(moment.MOMENTS, "分隔符_点赞") or "，"
-
-    def _names_text(self, names):
-        return "赞：" + self.sep.join(names)
-
-    def test_basic(self):
-        self.assertEqual(self.moment._split_like_names(self._names_text(["张三", "李四"])),
-                         ["张三", "李四"])
-
-    def test_empty(self):
-        self.assertEqual(self.moment._split_like_names(""), [])
-        self.assertEqual(self.moment._split_like_names("   "), [])
-
-    def test_drops_empty_parts(self):
-        text = self.sep.join(["张三", "", "  ", "李四"])
-        self.assertEqual(self.moment._split_like_names(text), ["张三", "李四"])
-
-    def test_no_prefix_still_parses(self):
-        self.assertEqual(self.moment._split_like_names(self.sep.join(["张三", "李四"])),
-                         ["张三", "李四"])
-
-
 class TestKeyCacheCrypto(unittest.TestCase):
-    """密钥缓存 DPAPI 封装：往返、明文兼容、损坏拒绝。"""
+    """密钥缓存封装：明文往返、旧缓存前缀拒绝。"""
 
     def test_round_trip(self):
         payload = b'{"chat_a.db": "aabb", "chat_b.db": "ccdd"}'
         blob = _protect_key_cache(payload)
-        if blob.startswith(b"dpapi1:"):
-            # DPAPI 可用环境：密文不等于明文，且能解回
-            self.assertNotIn(b"aabb", blob)
-            self.assertEqual(_unprotect_key_cache(blob), payload)
-        else:
-            # 无 pywin32 环境：退回明文（与旧版行为一致）
-            self.assertEqual(blob, payload)
+        self.assertEqual(blob, payload)
+        self.assertEqual(_unprotect_key_cache(blob), payload)
 
     def test_plaintext_passthrough(self):
         old = b'{"chat.db": "eeff"}'
@@ -177,32 +117,6 @@ class TestKeyCacheCrypto(unittest.TestCase):
     def test_corrupt_prefixed_rejected(self):
         self.assertEqual(_unprotect_key_cache(b"dpapi1:not-base64!!"), b"")
         self.assertEqual(_unprotect_key_cache(b"dpapi1:AAAA"), b"")
-
-
-class TestRhythmInvariants(unittest.TestCase):
-    """节奏层「只加长不缩短」的不变量（rhythm.py 注释承诺）。"""
-
-    def test_every_profile_nap_floor_ge_1(self):
-        for name, prof in rhythm.PROFILES.items():
-            lo, _hi = prof.nap
-            self.assertGreaterEqual(lo, 1.0, f"档位 {name} 的 nap 下限 < 1.0")
-
-    def test_off_profile_is_identity(self):
-        old = rhythm.profile().name
-        try:
-            rhythm.set_profile("off")
-            self.assertEqual(rhythm.spread(2.0, 5.0), 2.0)
-            self.assertEqual(rhythm.nap(0.0), 0.0)  # base=0 不触发 sleep
-        finally:
-            rhythm.set_profile(old)
-
-    def test_type_gap_pauses_then_returns(self):
-        old = rhythm.profile().name
-        try:
-            rhythm.set_profile("off")
-            self.assertEqual(rhythm.type_gap(), 0.04)  # off 档 = 原始固定值
-        finally:
-            rhythm.set_profile(old)
 
 
 if __name__ == "__main__":

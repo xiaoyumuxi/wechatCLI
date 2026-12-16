@@ -1,29 +1,27 @@
 # -*- coding: utf-8 -*-
-"""wechatauto 数据库读取模块（微信 4.x）
+"""wechatauto 数据库读取模块（macOS / 微信 4.x）
 
 通过读取微信本地 SQLCipher 加密数据库实现消息读取，不依赖 UI 自动化。
 
 原理：
-    1. 从微信配置文件（%APPDATA%/Tencent/xwechat/config/*.ini）定位数据目录；
-    2. 从 Weixin.exe 进程内存中只读扫描 ``com.Tencent.WCDB.Config.Cipher``
-       配置对象，提取每个数据库独立的 32 字节密钥（SQLCipher 4 格式，
-       PBKDF2-HMAC-SHA512, 256000 迭代）；
+    1. 定位 macOS 容器内的数据目录
+       ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files``；
+    2. 加载数据库密钥（由 ``python -m wechatauto.macos_keys`` 提取并缓存，
+       或通过 ``keys_file`` / ``master_key`` / ``WECHATAUTO_KEYS_FILE`` 提供），
+       每个库使用独立的 32 字节密钥（SQLCipher 4 格式，PBKDF2-SHA512 256000 迭代）；
     3. 按页解密数据库到临时目录（带缓存），再用标准 sqlite3 查询。
 
 限制：
-    - 微信必须处于登录状态（密钥存在于进程内存中，首次提取后本地缓存）；
+    - 需要终端具备「完全磁盘访问权限」；
     - 合并 -wal 时若微信正在 checkpoint，可能触发一次全量重建重试；
     - 仅支持读取，不支持发送。
 """
 
 from __future__ import annotations
 
-import ctypes
-import array
 import glob
 import hashlib
 import hmac as hmac_mod
-import base64
 import json
 import os
 import queue
@@ -36,7 +34,6 @@ import tempfile
 import threading
 import time
 import unicodedata
-from ctypes import wintypes
 from typing import Callable, Dict, List, Optional, Tuple
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -44,37 +41,7 @@ from wechatauto.logger import wxlog
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
-STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写）
-CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
-CONFIG_XOR_MASK = bytes.fromhex(
-    "d2c7442458020000004889442450488b"
-    "450048844c2448488944254048584c24"
-)
-HEX_LITERAL_RE = re.compile(rb"[xX]'([0-9a-fA-F]{64,192})'")
-
-# 主密钥 cfg 提取(同源算法, 每版本需重采锚点):
-#   weixin.dll 特征码(sub_1803308D0 机器码前缀, 其后 4×movabs 立即数 = XOR 材料)
-MASTER_DLL_PATTERN = bytes.fromhex(
-    "83ec404889d64889cb0f57c00f1142100f11024c8bb1c8020000"
-    "4883b9d0020000107209488b9bb8020000eb074881c3b8020000"
-    "4d85f60f880a0200004983fe10736d4c89761048c746180f0000"
-    "000f10030f110648b8"
-)
-MASTER_DLL_VERIFY = (b"488944242048b8", b"488944242848b8", b"488944243048b8")
-# 4.1.13+ 解密函数内的 XOR 核心循环特征（用于确认 movabs 簇属于 dbKey 解密）
-MASTER_XOR_CORE = bytes.fromhex("0fb64c0c2030")
-CFG_LANDMARK = b"global_config"   # cfg 对象地标字符串(SSO 内联)
-CFG_PTR_BACKS = (0x130, 0x138)    # 地标前指针链回退偏移候选(4.1.10.31=0x130, 4.1.7+/4.2.0.13=0x138)
-MODULE_READ_CHUNK = 8 * 1024 * 1024  # 大模块分块读取，避免单次 RPM 失败
-MGR_SINGLETON_RVA = 0xBB6B788      # 4.2.0.53: 管理器单例槽 RVA（版本敏感，静态重采）
-CFG_OFFSET = 0x68                 # v18 → cfg 指针偏移(版本敏感)
-CFG_DWORD_OFF = 0x40              # cfgDword(图片密钥派生源)
-CFG_WXID_OFF = 0x48               # wxId std::string
-CFG_CIPHER_OFF = 0x2B8            # dbKey 密文 std::string
-# 4.2.1.11: cfg 对象改由全局单例直取（global_config 地标链已失效）
-CFG_SINGLETON_RVA = 0xbcfbce8      # 4.2.1.11: 全局单例槽 RVA（版本敏感，静态重采）
-CFG_SING_OFF = 0x068              # 4.2.1.11: cfg 对象在单例内的偏移
-
+STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数会因精度差异恒不等→每秒重建缓存）
 MSG_TYPE_NAMES = {
     1: "文本",
     3: "图片",
@@ -88,48 +55,6 @@ MSG_TYPE_NAMES = {
     11000: "动画表情",         # 4.x 新版表情码（以复合码低 32 位出现，正文常为空）
     8594229559345: "红包",     # 红包卡片（0x7D100000031，get_moments 等场景会用）
 }
-
-
-class _MBI(ctypes.Structure):
-    _fields_ = [
-        ("BaseAddress", ctypes.c_void_p),
-        ("AllocationBase", ctypes.c_void_p),
-        ("AllocationProtect", wintypes.DWORD),
-        ("__alignment1", wintypes.DWORD),
-        ("RegionSize", ctypes.c_size_t),
-        ("State", wintypes.DWORD),
-        ("Protect", wintypes.DWORD),
-        ("Type", wintypes.DWORD),
-        ("__alignment2", wintypes.DWORD),
-    ]
-
-
-class _MODULEENTRY32W(ctypes.Structure):
-    _fields_ = [
-        ("dwSize", wintypes.DWORD),
-        ("th32ModuleID", wintypes.DWORD),
-        ("th32ProcessID", wintypes.DWORD),
-        ("GlblcntUsage", wintypes.DWORD),
-        ("ProccntUsage", wintypes.DWORD),
-        ("modBaseAddr", ctypes.c_void_p),
-        ("modBaseSize", wintypes.DWORD),
-        ("hModule", wintypes.HMODULE),
-        ("szModule", ctypes.c_wchar * 256),
-        ("szExePath", ctypes.c_wchar * 260),
-    ]
-
-
-_k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_k32.OpenProcess.restype = wintypes.HANDLE
-_k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-_k32.VirtualQueryEx.argtypes = [
-    wintypes.HANDLE, ctypes.c_void_p, ctypes.POINTER(_MBI), ctypes.c_size_t,
-]
-_k32.VirtualQueryEx.restype = ctypes.c_size_t
-_k32.ReadProcessMemory.argtypes = [
-    wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-    ctypes.POINTER(ctypes.c_size_t),
-]
 
 
 def _md5_hex(data: bytes) -> str:
@@ -196,38 +121,24 @@ def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) 
 
 
 # ---------------------------------------------------------------------------
-# 密钥缓存加密（DPAPI）
+# 密钥缓存格式
 # ---------------------------------------------------------------------------
-# keys.json 曾明文落盘两处（TEMP 工作目录 + 用户目录稳定副本），谁的 SQLCipher
-# 密钥谁能解库 —— 值得按当前 Windows 用户加密。无前缀 = 旧明文缓存，读取时
-# 原样解析（兼容），下一次保存自然升级为密文；没有 pywin32 的环境保存时退回
-# 明文（与旧版行为一致，不新增失败模式）。
+# macOS 上 keys.json 明文落盘（目录 0700、文件 0600）。保留旧 Windows DPAPI
+# 前缀的拒绝逻辑，避免误把旧密文当明文 JSON 解析。
 
 _KEY_CACHE_PREFIX = b"dpapi1:"
 
 
 def _protect_key_cache(payload: bytes) -> bytes:
-    try:
-        import win32crypt
-        blob = win32crypt.CryptProtectData(
-            payload, "wechatauto-keys", None, None, None, 0)
-        return _KEY_CACHE_PREFIX + base64.b64encode(blob)
-    except Exception:
-        return payload
+    """macOS 上密钥缓存直接明文落盘（文件权限 0600）。"""
+    return payload
 
 
 def _unprotect_key_cache(raw: bytes) -> bytes:
-    if not raw.startswith(_KEY_CACHE_PREFIX):
-        return raw  # 旧明文缓存
-    try:
-        import win32crypt
-        blob = base64.b64decode(raw[len(_KEY_CACHE_PREFIX):])
-        _desc, payload = win32crypt.CryptUnprotectData(blob, None, None, None, 0)
-        return payload
-    except Exception:
-        # 前缀在但解不开（换用户/被拷走/损坏）：按空缓存处理，
-        # 绝不伪装成明文继续解析
+    # 旧 Windows DPAPI 缓存（dpapi1: 前缀）不再支持；普通明文原样返回。
+    if raw.startswith(_KEY_CACHE_PREFIX):
         return b""
+    return raw
 
 
 def _sqlite_text_factory(data: bytes):
@@ -241,557 +152,6 @@ def _sqlite_text_factory(data: bytes):
 # ---------------------------------------------------------------------------
 # 主密钥 cfg 提取(同源算法; 锚点每版本重采)
 # ---------------------------------------------------------------------------
-def _find_weixin_module(pid: int) -> Optional[Tuple[int, int, str]]:
-    """返回 (模块基址, 模块大小, 路径); weixin.dll 为微信 4.x 主模块"""
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.Module32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
-    k32.Module32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MODULEENTRY32W)]
-    snap = k32.CreateToolhelp32Snapshot(0x08 | 0x10, pid)
-    if not snap or snap == -1 or snap == (1 << 64) - 1:
-        return None
-    try:
-        me = _MODULEENTRY32W()
-        me.dwSize = ctypes.sizeof(me)
-        ok = k32.Module32FirstW(snap, ctypes.byref(me))
-        while ok:
-            if me.szModule and me.szModule.lower() == "weixin.dll":
-                return (me.modBaseAddr or 0), me.modBaseSize, me.szExePath
-            me.dwSize = ctypes.sizeof(me)
-            ok = k32.Module32NextW(snap, ctypes.byref(me))
-    finally:
-        k32.CloseHandle(snap)
-    return None
-
-
-def _extract_movabs_xor_key_from_data(data: bytes) -> Optional[bytes]:
-    """从 weixin.dll 映像字节提取老链 4×movabs 立即数（32 字节 XOR 材料）。"""
-    hit = data.find(MASTER_DLL_PATTERN)
-    if hit < 0:
-        return None
-    take = min(200, len(data) - hit)
-    hex_txt = data[hit:hit + take].hex()
-    hex_txt = hex_txt[len(MASTER_DLL_PATTERN) * 2:]  # 丢弃特征码自身
-    key = ""
-    for vf in MASTER_DLL_VERIFY:
-        if len(hex_txt) < 30 or hex_txt[16:30] != vf.decode():
-            return None
-        key += hex_txt[0:16]
-        hex_txt = hex_txt[30:]
-    if len(hex_txt) < 16:
-        return None
-    key += hex_txt[0:16]
-    try:
-        return bytes.fromhex(key)
-    except ValueError:
-        return None
-
-
-def _extract_movabs_xor_key(dll_path: str) -> Optional[bytes]:
-    """从 weixin.dll 特征码后提取 4×movabs 立即数拼接成 32 字节 XOR 材料。
-
-    特征码(sub_1803308D0 前缀)后紧跟 4 个 '48 b8 <imm64>' movabs 指令,
-    立即数即主密钥的 XOR 材料。小版本通常不改此代码段, 大版本需重采。
-    """
-    try:
-        with open(dll_path, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
-    return _extract_movabs_xor_key_from_data(data)
-
-
-def _extract_modern_cfg_candidates_from_data(data: bytes) -> List[Tuple[bytes, int]]:
-    """从 weixin.dll 映像提取 4.1.13+ 的 (XOR 材料, 密文槽偏移) 候选。
-
-    现代解密函数含多个 movabs 簇，dbKey 密文槽也会随版本漂移
-    （4.2.0.13 实测 0x2B8→0x2F8）。这里按现代多 movabs 簇候选算法还原每个簇：
-
-    1. 在 87 字节特征码后 0x800 内找 4 连
-       ``48 b8 <imm64> / 48 89 44 24 <20|28|30|38>``，拼接 32 字节材料；
-    2. 在簇前 0x300 内找 ``4C 8B B1 <szOff>`` + ``48 83 B9 <capOff>``
-       且 ``capOff == szOff + 8``，反推密文槽 ``szOff - 0x10``；
-    3. 簇后 0x500 内必须出现 XOR 核心循环 ``0f b6 4c 0c 20 30``。
-
-    返回去重后的候选，供调用方用数据库页 1 HMAC 逐个校验。
-    """
-    hit = data.find(MASTER_DLL_PATTERN)
-    if hit < 0:
-        return []
-    out: List[Tuple[bytes, int]] = []
-    seen = set()
-    i = hit
-    end = min(len(data), hit + 0x800)
-    while i + 60 <= end:
-        if data[i:i + 2] != b"\x48\xb8":
-            i += 1
-            continue
-        cursor = i
-        key = bytearray()
-        valid = True
-        for slot in (0x20, 0x28, 0x30, 0x38):
-            tail = bytes((0x48, 0x89, 0x44, 0x24, slot))
-            if (cursor + 15 > len(data)
-                    or data[cursor:cursor + 2] != b"\x48\xb8"
-                    or data[cursor + 10:cursor + 15] != tail):
-                valid = False
-                break
-            key += data[cursor + 2:cursor + 10]
-            cursor += 15
-        if not valid or len(key) != 32:
-            i += 1
-            continue
-        cipher_off = -1
-        begin = max(0, i - 0x300)
-        for j in range(begin, i - 11):
-            if data[j:j + 3] != b"\x4c\x8b\xb1":
-                continue
-            sz_off = struct.unpack_from("<I", data, j + 3)[0]
-            for k in range(j + 7, min(i - 6, j + 21)):
-                if data[k:k + 3] != b"\x48\x83\xb9":
-                    continue
-                cap_off = struct.unpack_from("<I", data, k + 3)[0]
-                if cap_off == sz_off + 8:
-                    cipher_off = sz_off - 0x10
-            if cipher_off >= 0:
-                break
-        if cipher_off >= 0:
-            core_hit = data.find(MASTER_XOR_CORE, cursor)
-            if core_hit >= 0 and core_hit - cursor <= 0x500:
-                item = (bytes(key), cipher_off)
-                if item not in seen:
-                    seen.add(item)
-                    out.append(item)
-        i = cursor
-    return out
-
-
-def _looks_like_hex_text(blob: bytes) -> bool:
-    """32 字节且全部为 ASCII hex 字符 → 该槽存的是图片摘要等文本派生值。"""
-    if len(blob) != 32:
-        return False
-    return all(v in b"0123456789abcdefABCDEF" for v in blob)
-
-
-def _read_remote_string(h, read, addr: int) -> str:
-    """跨进程读 MSVC x64 std::string(SSO: size<=15 内联, 否则堆指针)"""
-    sz_buf = read(addr + 16, 8)
-    if not sz_buf:
-        return ""
-    size = struct.unpack_from("<Q", sz_buf)[0]
-    if size <= 0 or size > 0x7FFFFFFF:
-        return ""
-    if size <= 15:
-        data = read(addr, size)
-    else:
-        p_buf = read(addr, 8)
-        if not p_buf:
-            return ""
-        data = read(struct.unpack_from("<Q", p_buf)[0], size)
-    if not data:
-        return ""
-    return data[:size].decode("utf-8", "replace")
-
-
-def _read_remote_bytes(h, read, addr: int) -> Optional[bytes]:
-    """跨进程读字节缓冲(std::string 布局: data@+0, size@+16, cap@+24)"""
-    sz_buf = read(addr + 16, 8)
-    if not sz_buf:
-        return None
-    size = struct.unpack_from("<Q", sz_buf)[0]
-    if size <= 0 or size > 0x400:
-        return None
-    cap_buf = read(addr + 24, 4)
-    cap = struct.unpack_from("<I", cap_buf)[0] if cap_buf else 0
-    if (cap | 0xF) == 0xF:
-        data = read(addr, size)          # SSO 内联
-    else:
-        p_buf = read(addr, 8)
-        if not p_buf:
-            return None
-        data = read(struct.unpack_from("<Q", p_buf)[0], size)
-    if not data or len(data) != size:
-        return None
-    return data[:size]
-
-
-def extract_master_key_from_cfg(
-    pid: int,
-    validate: Optional[Callable[[str], bool]] = None,
-) -> Optional[Tuple[str, int, str]]:
-    """从 Weixin.exe 进程提取 (主密钥hex, cfgDword, wxId)。
-
-    流程(同源算法): 整块读 weixin.dll 映像 → 扫 global_config
-    SSO 地标 → 指针链 cfg → 读 cfg+0x40 cfgDword、cfg+0x48 wxId，再逐个
-    尝试候选密文槽 → XOR DLL movabs 材料得主密钥。
-
-    密文槽候选：
-    * 老链：cfg+0x2B8 + 特征码后的 4×movabs 材料（4.1.x / 4.2.0.53 仍有效）；
-    * 现代链：从 DLL 多 movabs 簇反推的 (材料, 槽偏移)，覆盖 0x2B8→0x2F8
-      漂移（4.2.0.13）。XOR 后若为 32 位 ASCII hex 文本，说明该槽已改存
-      图片摘要（imageAesKey 文本），跳过。
-
-    ``validate`` 可选：对候选主密钥做真实校验（如页 1 HMAC 派生），
-    通过的候选优先返回；全部未通过时仍返回首个非文本候选，保持老版本
-    以及「主密钥属于其它账号」场景下的旧行为。提取失败返回 None。
-    """
-    base, mod_size, dll_path = _find_weixin_module(pid) or (0, 0, "")
-    if not base or not dll_path or mod_size <= 0 or mod_size >= 0x40000000:
-        return None
-    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-    if not h:
-        return None
-    try:
-        def read(addr: int, n: int):
-            buf = ctypes.create_string_buffer(n)
-            br = ctypes.c_size_t(0)
-            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value == n:
-                return buf.raw[:n]
-            return None
-
-        # 整块读 weixin.dll 映像（大模块分块，避免单次 RPM 失败）。任一分块
-        # 读取失败则保留已读前缀继续扫描，与既有实现行为一致。
-        chunks: List[bytes] = []
-        for off in range(0, mod_size, MODULE_READ_CHUNK):
-            want = min(MODULE_READ_CHUNK, mod_size - off)
-            part = read(base + off, want)
-            if not part:
-                break
-            chunks.append(part)
-        image = b"".join(chunks)
-        if not image:
-            return None
-        # 4.2.1.11 单例链：全局单例槽 → [singleton+0x068] → cfg（地标链已失效）
-        cfg = 0
-        sg_buf = read(base + CFG_SINGLETON_RVA, 8)
-        if sg_buf:
-            singleton = struct.unpack_from("<Q", sg_buf)[0]
-            if 0x10000 <= singleton < 0x800000000000:
-                cfg_ptr_buf = read(singleton + CFG_SING_OFF, 8)
-                if cfg_ptr_buf:
-                    cand = struct.unpack_from("<Q", cfg_ptr_buf)[0]
-                    if 0x10000 <= cand < 0x800000000000:
-                        cfg = cand
-        # 地标链（4.1.x / 4.2.0.x）：单例链未命中时回退
-        if not cfg:
-            # 扫 global_config SSO 地标(size==13@+16, cap==15@+24, 内容内联@+0)。
-            # bytes.rfind 走 C 层，避免对 200MB 映像做 Python 逐 8 字节循环。
-            pos = -1
-            phase = (len(image) - 8) % 8
-            search_end = len(image)
-            while True:
-                idx = image.rfind(CFG_LANDMARK, 0, search_end)
-                if idx < 0:
-                    break
-                size_off = idx + 16
-                if (size_off % 8 == phase and size_off + 12 <= len(image)
-                        and struct.unpack_from("<I", image, size_off)[0] == len(CFG_LANDMARK)):
-                    cap = struct.unpack_from("<I", image, size_off + 8)[0]
-                    if cap and (cap | 0xF) == 0xF:
-                        pos = size_off
-                        break
-                search_end = idx
-            if pos < 0:
-                return None
-            # 指针链: v18 = *(base + pos - off); cfg = *(v18 + CFG_OFFSET)
-            # 4.1.10.31 用 0x130，4.1.7+/4.2.0.13 用 0x138，按候选自适应。
-            for back in CFG_PTR_BACKS:
-                v18_buf = read(base + pos - back, 8)
-                if not v18_buf:
-                    continue
-                v18 = struct.unpack_from("<Q", v18_buf)[0]
-                if not v18:
-                    continue
-                cfg_buf = read(v18 + CFG_OFFSET, 8)
-                if not cfg_buf:
-                    continue
-                cand = struct.unpack_from("<Q", cfg_buf)[0]
-                if 0x10000 <= cand < 0x800000000000:
-                    cfg = cand
-                    break
-        if not cfg:
-            return None
-        # cfgDword + wxId
-        dw_buf = read(cfg + CFG_DWORD_OFF, 4)
-        cfg_dword = struct.unpack_from("<I", dw_buf)[0] if dw_buf else 0
-        wxid = _read_remote_string(h, read, cfg + CFG_WXID_OFF)
-
-        # 候选密文槽：老链优先（保住 4.1.x），再补现代多簇候选。
-        candidates: List[Tuple[bytes, int]] = []
-        seen = set()
-        try:
-            with open(dll_path, "rb") as f:
-                dll_data = f.read()
-        except OSError:
-            dll_data = b""
-        if dll_data:
-            legacy = _extract_movabs_xor_key_from_data(dll_data)
-            if legacy:
-                candidates.append((legacy, CFG_CIPHER_OFF))
-                seen.add((legacy, CFG_CIPHER_OFF))
-            for material, off in _extract_modern_cfg_candidates_from_data(dll_data):
-                if (material, off) not in seen:
-                    seen.add((material, off))
-                    candidates.append((material, off))
-        else:
-            legacy = _extract_movabs_xor_key(dll_path)
-            if legacy:
-                candidates.append((legacy, CFG_CIPHER_OFF))
-
-        fallback: Optional[str] = None
-        for material, off in candidates:
-            cipher = _read_remote_bytes(h, read, cfg + off)
-            if not cipher or len(cipher) != 32 or len(material) != 32:
-                continue
-            master = bytes(a ^ b for a, b in zip(cipher, material))
-            if _looks_like_hex_text(master):
-                # 图片摘要文本（如 969fc33d...），不是 dbKey 密文
-                continue
-            hex_key = master.hex()
-            if validate is not None:
-                try:
-                    if validate(hex_key):
-                        return hex_key, cfg_dword, wxid
-                except Exception:
-                    pass
-            if fallback is None:
-                fallback = hex_key
-        if fallback is not None:
-            return fallback, cfg_dword, wxid
-        return None
-    finally:
-        _k32.CloseHandle(h)
-
-
-
-
-def scan_cfg_dword_by_wxid(pid: int, wxid: str,
-                           validate: Optional[Callable[[int], bool]] = None
-                           ) -> Optional[int]:
-    """扫描内存中用 wxid 结构定位 cfgDword（4.2.1.52 单例链失效时的回退）。
-
-    cfg 对象布局：``+0x40`` 是 cfgDword(uint32)，``+0x48`` 是 wxId
-    ``std::string``（8 字节数据指针）。因此对每 8 字节对齐位置检查
-    「uint32 像 cfgDword 且紧随其后的指针指向 wxid 字符串」即可把候选从
-    上千万个 uint32 收缩到数百个，再用 ``validate``（派生 key 试解图片密文）
-    唯一确认。全程 ReadProcessMemory 只读；无注入、无写、无调试器。
-    """
-    if not wxid:
-        return None
-    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-    if not h:
-        return None
-    try:
-        wbytes = wxid.encode("ascii", "replace")
-        wlen = len(wbytes)
-
-        def _read(addr: int, n: int) -> Optional[bytes]:
-            buf = ctypes.create_string_buffer(n)
-            br = ctypes.c_size_t(0)
-            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
-                                      ctypes.byref(br)) and br.value == n:
-                return buf.raw[:n]
-            return None
-
-        cands = set()
-        addr = 0
-        while True:
-            mbi = _MBI()
-            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
-                                      ctypes.byref(mbi), ctypes.sizeof(mbi)):
-                break
-            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
-                    and not (mbi.Protect & 0x100)
-                    and 0 < mbi.RegionSize < 0x2000000):
-                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
-                if buf:
-                    for off in range(0, len(buf) - 16, 8):
-                        d = struct.unpack_from("<I", buf, off)[0]
-                        if not (100_000_000 <= d < 0x100000000):
-                            continue
-                        ptr = struct.unpack_from("<Q", buf, off + 8)[0]
-                        if not (0x10000 <= ptr < 0x800000000000):
-                            continue
-                        if _read(ptr, wlen) == wbytes:
-                            cands.add(d)
-            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
-        if not cands:
-            return None
-        if validate is None:
-            return None
-        for d in cands:
-            try:
-                if validate(d):
-                    return d
-            except Exception:
-                continue
-        return None
-    finally:
-        _k32.CloseHandle(h)
-
-
-def scan_cfg_dword_by_xor(pid: int, xor_key: int,
-                          validate: Callable[[int], bool]) -> Optional[int]:
-    """全内存 uint32 兜底：cfgDword & 0xFF == 缩略图 XOR 密钥时派生验证。
-
-    不依赖 cfg 对象布局（比 wxid 结构扫描更鲁棒）。xor_key 来自缩略图末尾
-    FF D9 统计，能把候选缩到百万级，再用 ``validate``（派生 key 试解图片密文）
-    唯一确认。只读；无注入、无写、无调试器。
-    """
-    if not (0 <= xor_key <= 0xFF):
-        return None
-    h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-    if not h:
-        return None
-    try:
-
-        def _read(addr: int, n: int) -> Optional[bytes]:
-            buf = ctypes.create_string_buffer(n)
-            br = ctypes.c_size_t(0)
-            if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
-                                      ctypes.byref(br)) and br.value == n:
-                return buf.raw[:n]
-            return None
-
-        cands = set()
-        addr = 0
-        while True:
-            mbi = _MBI()
-            if not _k32.VirtualQueryEx(h, ctypes.c_void_p(addr),
-                                       ctypes.byref(mbi), ctypes.sizeof(mbi)):
-                break
-            if (mbi.State == 0x1000 and (mbi.Protect & 0xFF) & 0xE6
-                    and not (mbi.Protect & 0x100)
-                    and 0 < mbi.RegionSize < 0x2000000):
-                buf = _read(mbi.BaseAddress or 0, mbi.RegionSize)
-                if buf:
-                    n = len(buf) // 4
-                    arr = array.array("I")
-                    arr.frombytes(buf[:n * 4])
-                    for v in arr:
-                        if v >= 1_000_000 and (v & 0xFF) == xor_key:
-                            cands.add(v)
-            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
-        for d in cands:
-            try:
-                if validate(d):
-                    return d
-            except Exception:
-                continue
-        return None
-    finally:
-        _k32.CloseHandle(h)
-
-
-def extract_image_key_seed(pid: int, wxid: Optional[str] = None,
-                           validate: Optional[Callable[[int], bool]] = None
-                           ) -> Optional[Tuple[int, Optional[str]]]:
-    """被动只读提取图片密钥派生种子 (cfgDword, imageDigestHex32|None)。
-
-        mgr      = *(weixin.dll + MGR_SINGLETON_RVA)
-        account  = *(mgr + 0x68)
-        cfgDword = *(account + 0x40)
-        digest   = XOR(*(account+0x2B8 掩码串), movabs 材料)   # MD5hex32
-
-    全程 ReadProcessMemory 只读；无注入、无写、无调试器。
-    老版本（4.1.x / 4.2.0.11）MGR 单例槽无效时回退旧 cfg 链
-    （extract_master_key_from_cfg）。
-    """
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    h = k32.OpenProcess(0x0010 | 0x0400, False, pid)
-    if not h:
-        return None
-    try:
-        mod = _find_weixin_module(pid)
-        if not mod:
-            return None
-        dll_base, dll_size, dll_path = mod
-
-        def _read(addr: int, n: int) -> Optional[bytes]:
-            buf = ctypes.create_string_buffer(n)
-            br = ctypes.c_size_t(0)
-            ok = k32.ReadProcessMemory(h, ctypes.c_void_p(addr),
-                                       buf, n, ctypes.byref(br))
-            if ok and br.value == n:
-                return buf.raw[:n]
-            return None
-
-        def _read_q(addr: int) -> Optional[int]:
-            raw = _read(addr, 8)
-            return struct.unpack("<Q", raw)[0] if raw else None
-
-        cfg_dword = None
-        digest_hex = None
-
-        # ── 新链（4.2.0.53）：mgr 单例 → account → seed ──
-        mgr = _read_q(dll_base + MGR_SINGLETON_RVA)
-        if mgr and 0x10000 < mgr < 0x7FFFFFFFFFFF:
-            account = _read_q(mgr + 0x68)
-            if account and 0x10000 < account < 0x7FFFFFFFFFFF:
-                n_val = _read_q(account + 0x40)
-                if n_val is not None and 0 < n_val < 0xFFFFFFFF:
-                    cfg_dword = n_val
-                sb = _read(account + 0x2B8, 48)
-                if sb:
-                    sptr = struct.unpack_from("<Q", sb, 0)[0]
-                    slen = struct.unpack_from("<Q", sb, 16)[0]  # 4.2.0.53: string 字段 16B 对齐（ptr/len/cap 间有填充）
-                    if sptr and 0 < slen <= 256:
-                        masked = _read(sptr, min(slen, 64))
-                        xor_mat = _extract_movabs_xor_key(dll_path)
-                        if masked and xor_mat:
-                            digest_hex = bytes(
-                                b ^ xor_mat[i % 32]
-                                for i, b in enumerate(masked)
-                            ).decode("ascii", errors="replace")
-                            if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
-                                digest_hex = None
-
-        # ── 4.2.1.11 单例链：全局单例 → [singleton+0x068] → cfg → 摘要 ──
-        if cfg_dword is None:
-            sg_buf = _read(dll_base + CFG_SINGLETON_RVA, 8)
-            if sg_buf:
-                singleton = struct.unpack_from("<Q", sg_buf)[0]
-                if 0x10000 < singleton < 0x7FFFFFFFFFFF:
-                    cfg_ptr_buf = _read(singleton + CFG_SING_OFF, 8)
-                    if cfg_ptr_buf:
-                        cfg = struct.unpack_from("<Q", cfg_ptr_buf)[0]
-                        if 0x10000 < cfg < 0x7FFFFFFFFFFF:
-                            n_val = _read_q(cfg + 0x40)
-                            if n_val is not None and 0 < n_val < 0xFFFFFFFF:
-                                cfg_dword = n_val
-                            sb = _read(cfg + 0x2B8, 48)
-                            if sb:
-                                sptr = struct.unpack_from("<Q", sb, 0)[0]
-                                slen = struct.unpack_from("<Q", sb, 16)[0]
-                                if sptr and 0 < slen <= 256:
-                                    masked = _read(sptr, min(slen, 64))
-                                    xor_mat = _extract_movabs_xor_key(dll_path)
-                                    if masked and xor_mat:
-                                        digest_hex = bytes(
-                                            b ^ xor_mat[i % 32]
-                                            for i, b in enumerate(masked)
-                                        ).decode("ascii", errors="replace")
-                                        if not re.fullmatch(r"[0-9a-f]{32}", digest_hex):
-                                            digest_hex = None
-
-        # ── 旧链回退（4.1.x / 4.2.0.11）：global_config 地标 + 自适应 CFG_PTR_BACKS ──
-        if cfg_dword is None:
-            auto = extract_master_key_from_cfg(pid)
-            if auto:
-                cfg_dword = auto[1]
-
-        # ── 4.2.1.52 回退：wxid 结构定位 cfgDword（单例/地标链全部失效时）──
-        if cfg_dword is None and wxid and validate is not None:
-            cfg_dword = scan_cfg_dword_by_wxid(pid, wxid, validate)
-
-        if cfg_dword is None:
-            return None
-        return cfg_dword, (digest_hex or None)
-    finally:
-        k32.CloseHandle(h)
-
 def _decrypt_page(enc_key: bytes, page: bytes, pgno: int) -> bytes:
     iv = page[PAGE_SZ - RESERVE_SZ: PAGE_SZ - RESERVE_SZ + 16]
     if pgno == 1:
@@ -938,7 +298,11 @@ class WeChatDB:
     ):
         self.db_dir = db_dir or auto_detect_db_dir()
         if not self.db_dir:
-            raise RuntimeError("未找到微信数据库目录，请通过 db_dir 参数手动指定")
+            raise RuntimeError(
+                "未找到微信数据库目录，请通过 db_dir 参数手动指定"
+                "（macOS 默认路径为 ~/Library/Containers/com.tencent.xinWeChat/"
+                "Data/Documents/xwechat_files；若目录存在但读不了，请在「系统设置 → "
+                "隐私与安全性 → 完全磁盘访问权限」中勾选当前终端/Python 应用）")
         self.account = account or self._pick_account()
         self.account_dir = os.path.join(self.db_dir, self.account)
         self.workdir = workdir or os.path.join(
@@ -1034,14 +398,6 @@ class WeChatDB:
 
         master = self.master_key
         if not master:
-            try:
-                auto = self.extract_master_key()
-            except Exception:
-                auto = None
-            if auto:
-                master = auto[0]
-                self.master_key = master
-        if not master:
             return False
 
         def probe(acct: str):
@@ -1057,7 +413,7 @@ class WeChatDB:
                 self.workdir, self.keys_file = workdir, keys_file
                 self._keys = {}
                 if os.path.exists(keys_file):     # 先用该账号已有缓存
-                    # 走 _load_key_cache：兼容 DPAPI 密文与明文旧缓存
+                    # 走 _load_key_cache：读取该账号已有的密钥缓存
                     self._keys.update(self._load_key_cache(keys_file))
                 if not any(self._key_works(rel) for rel, _, _ in self._db_files):
                     self._keys.update(self.derive_keys_from_master(master))
@@ -1093,15 +449,10 @@ class WeChatDB:
         return True
 
     def _load_or_extract_keys(self, master_key: Optional[str] = None) -> None:
-        """加载/提取密钥, 五层优先级:
+        """加载密钥：显式 master_key / 本地缓存（稳定目录、环境变量、工作缓存）。
 
-        1. 显式 master_key(构造参数) → 主密钥派生;
-        2. 本地缓存 keys.json(已验证);
-        3. Config.Cipher 内存扫描(4.1+ 主路径);
-        4. cfg 自动提取(老版本回退);
-        5. 密钥提取(最终回退)。
-
-        派生/扫描结果均经 SQLCipher4 页1 HMAC 强校验, 零误报。
+        所有密钥均经 SQLCipher4 页 1 HMAC 校验。缺失时提示运行
+        ``python -m wechatauto.macos_keys`` 重新提取。
         """
         if master_key:
             self._keys.update(self.derive_keys_from_master(master_key))
@@ -1113,28 +464,19 @@ class WeChatDB:
             self.master_key = None
             self.cfg_dword = None
             self.image_digest = None
-            
-            # 优先级1: 尝试已保存的密钥——多位置合并（稳定副本 > 工作缓存 > .bak >
-            # 其它账号缓存），全部经页1 HMAC 校验，只保留真能用的
             cache_paths = []
             sf = self._stable_key_file()
             if sf:
                 cache_paths.append(sf)
+            env_keys = os.environ.get("WECHATAUTO_KEYS_FILE")
+            if env_keys:
+                cache_paths.append(env_keys)
             cache_paths += [self.keys_file, self.keys_file + ".bak"]
-            try:
-                for other in _find_account_dirs(self.db_dir):
-                    oa = os.path.basename(other)
-                    if oa != self.account:
-                        cache_paths.append(os.path.join(
-                            tempfile.gettempdir(), "wechatauto_db", oa, "keys.json"))
-            except Exception:
-                pass
             for cp in cache_paths:
                 if not os.path.exists(cp):
                     continue
                 for rel, key in self._load_key_cache(cp).items():
                     self._keys.setdefault(rel, key)
-            # 只保留能通过页1 校验的（丢弃错账号/陈旧条目）
             if self._keys:
                 valid: Dict[str, bytes] = {}
                 for rel, k in self._keys.items():
@@ -1142,11 +484,8 @@ class WeChatDB:
                         if self._key_works(rel):
                             valid[rel] = k
                     except Exception:
-                        continue          # 缓存里可能残留已不存在的库条目，忽略
+                        continue
                 self._keys = valid
-                # 规范化存储形式：48 字节（key+salt）只适用于「明文头」库；
-                # 若能以 32 字节裸密钥通过页1 校验，说明是标准库 → 截回 32 字节。
-                # （否则解密会走错分支，产出 file is not a database 的文件）
                 for rel in list(self._keys):
                     k = self._keys[rel]
                     if len(k) != 48:
@@ -1159,89 +498,25 @@ class WeChatDB:
                     if _verify_enc_key(k[:32], _p1):
                         self._keys[rel] = k[:32]
                 self._save_keys()
-            
-            missing = [
-                rel for rel, path, _ in self._db_files
-                if rel not in self._keys or not self._key_works(rel)
-            ]
-            
-            # 优先级2: Config.Cipher 内存扫描(4.1+ 主路径)
-            if missing:
-                extracted = self.extract_keys()
-                self._keys.update(extracted)
-                self._save_keys()
-            
-            # 尝试提取cfg_dword用于图片密钥派生
-            if self.cfg_dword is None:
-                wx_pids = self._find_weixin_pids()
-                if wx_pids:
-                    seed = extract_image_key_seed(wx_pids[0])
-                    if seed:
-                        self.cfg_dword, self.image_digest = seed
-            if self.cfg_dword is None:
-                auto = self.extract_master_key()
-                if auto:
-                    _, cfg_dword, _ = auto
-                    self.cfg_dword = cfg_dword
-            
-            missing = [
-                rel for rel, path, _ in self._db_files
-                if rel not in self._keys or not self._key_works(rel)
-            ]
-            
-            # 优先级3: cfg 自动提取(老版本回退)
-            # 注意：cfg 路径在微信 4.1.13+ 会返回**不可信的主密钥**（v1.1.9 起已把
-            # Config.Cipher 内存扫描提为主路径，此处仅作老版本回退）。若它一把库都
-            # 复现不出来，要明确告警，而不是静默当成成功。
-            if missing:
-                auto = self.extract_master_key()
-                if auto:
-                    master, cfg_dword, _ = auto
-                    derived = self.derive_keys_from_master(master)
-                    self.cfg_dword = cfg_dword
-                    if derived:
-                        self.master_key = master
-                        self._keys.update(derived)
-                        self._save_keys()
-                    else:
-                        import sys as _sys
-                        print(
-                            "[wechatauto] 提示: cfg 主密钥无法复现任何库密钥"
-                            "（微信 4.1.13+ 已知问题，cfg 路径已不可信）。当前依赖 "
-                            "Config.Cipher 内存扫描；若扫描也失败，请运行 "
-                            "python -m wechatauto.diagnose_keys",
-                            file=_sys.stderr,
-                        )
-        def _still_now():
-            return [rel for rel, _, _ in self._db_files if not self._key_works(rel)]
 
-        still = _still_now()
-        # 账号自愈（第一步，便宜）：先试其它账号目录已有的缓存/主密钥派生
+        still = [rel for rel, _, _ in self._db_files if not self._key_works(rel)]
         if still and self._try_other_accounts():
-            still = _still_now()
+            still = [rel for rel, _, _ in self._db_files if not self._key_works(rel)]
         if still:
-            # 账号自愈（第二步，彻底）：一次内存扫描收集候选密钥材料，对**每个账号
-            # 目录**分别做 HMAC 打分，选能解开的那一个——不再依赖 mtime 启发式，
-            # 从根上解决“微信每次更新后重写 .db → 选错账号 → 0 密钥”。
-            try:
-                cands = self._all_key_candidates()
-            except Exception:
-                cands = set()
-            if cands and self._select_account_by_keys(cands):
-                still = _still_now()
-        if still:
-            import sys as _sys
             total = len(self._db_files)
             print(
                 "[wechatauto] 警告: 以下库无可用密钥，无法解密: %s"
                 % ", ".join(still),
-                file=_sys.stderr,
+                file=sys.stderr,
             )
             print(
-                "[wechatauto] 已加载 %d/%d 个密钥 (缓存: %s)。请确认微信已登录，"
-                "可运行 python -m wechatauto.diagnose_keys 排查"
+                "[wechatauto] 已加载 %d/%d 个密钥 (缓存: %s)。可运行 "
+                "`python -m wechatauto.macos_keys` 提取密钥（需先正常退出微信），"
+                "或用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
+                "环境变量 WECHATAUTO_KEYS_FILE 提供密钥；"
+                "并确认终端有「完全磁盘访问权限」。"
                 % (total - len(still), total, self.keys_file),
-                file=_sys.stderr,
+                file=sys.stderr,
             )
             try:
                 accounts = sorted(os.path.basename(d)
@@ -1253,7 +528,7 @@ class WeChatDB:
                     "[wechatauto]  >> 检测到多个微信账号目录: %s；当前使用: %s。"
                     "若仍报错，请用 WeChatDB(account=\"当前登录账号\") 显式指定"
                     % (", ".join(accounts), self.account),
-                    file=_sys.stderr,
+                    file=sys.stderr,
                 )
         self.unkeyed = still
 
@@ -1304,21 +579,6 @@ class WeChatDB:
                 return True
         return False
 
-    def extract_master_key(self) -> Optional[Tuple[str, int, str]]:
-        """从 Weixin.exe 进程 cfg 自动提取 (主密钥hex, cfgDword, wxId)。
-
-        遍历微信进程调 extract_master_key_from_cfg，并用当前账号的库页 1
-        校验候选密文槽（4.2.0.13 起 +0x2B8 改存图片摘要，真正密文槽
-        漂移到 +0x2F8，多候选必须靠密码学校验区分）。
-        微信未运行或锚点漂移(版本变更)时返回 None, 由调用方回退。
-        """
-        pids = self._find_weixin_pids()
-        for pid in pids:
-            got = extract_master_key_from_cfg(pid, validate=self._master_key_works)
-            if got:
-                return got
-        return None
-
     def _key_works(self, rel: str) -> bool:
         """该库密钥是否能通过页1 校验（rel 已不存在等异常一律 False）。"""
         key = self._keys.get(rel)
@@ -1338,295 +598,6 @@ class WeChatDB:
                 return path
         raise KeyError(rel)
 
-    def extract_keys(self) -> Dict[str, bytes]:
-        """从 Weixin.exe 进程内存扫描 Config.Cipher 对象，提取各库密钥"""
-        pids = self._find_weixin_pids()
-        if not pids:
-            raise RuntimeError("未检测到 Weixin.exe，请先登录微信再运行")
-        keys: Dict[str, bytes] = {}
-        tested: set = set()
-        for pid in pids:
-            keys.update(self._extract_keys_pid(pid, tested))
-            if len(keys) >= len(self._db_files):
-                break
-        return keys
-
-    def _collect_key_candidates(self, pid: int, seen: set) -> set:
-        """收集候选密钥材料（**不做账号校验**）：{(cand, salt_or_None), ...}
-
-        与 `_extract_keys_pid` 的区别：这里只负责“找出可能是密钥的 32 字节
-        （或 32+16 带显式 salt）”，校验交给调用方对**每个账号目录**分别做。
-        原因：内存里的密钥属于**当前登录账号**，只有对正确的账号目录才能通过
-        页1 HMAC；这样账号选择由密码学校验决定，不再依赖“最近修改 .db”启发式
-        （微信每次更新会重写 .db，mtime 全变 → 启发式会选错账号 → 0 密钥）。
-        """
-        h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-        if not h:
-            return set()
-        out: set = set()
-        try:
-            def read(addr: int, n: int):
-                buf = ctypes.create_string_buffer(n)
-                br = ctypes.c_size_t(0)
-                if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n,
-                                          ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
-                return None
-
-            needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
-            pairs = [
-                struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
-                for addr in needles
-            ]
-            for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
-                    node = read(qaddr - 0x10, 0x50)
-                    if not node or len(node) < 0x40:
-                        continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
-                        continue
-                    if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
-                        continue
-                    config_ptr = struct.unpack_from("<Q", node, 0x28)[0]
-                    if not (0x10000 <= config_ptr < 0x800000000000):
-                        continue
-                    obj = read(config_ptr + 0x88, 0x28)
-                    if not obj or len(obj) < 0x18:
-                        continue
-                    data_ptr = struct.unpack_from("<Q", obj, 0x8)[0]
-                    data_len = struct.unpack_from("<Q", obj, 0x10)[0]
-                    if not (0 < data_len <= 1024 and 0x10000 <= data_ptr < 0x800000000000):
-                        continue
-                    blob = read(data_ptr, int(data_len))
-                    if not blob or len(blob) != data_len:
-                        continue
-                    decoded = bytes(
-                        v ^ CONFIG_XOR_MASK[i % len(CONFIG_XOR_MASK)]
-                        for i, v in enumerate(blob)
-                    )
-                    for m in HEX_LITERAL_RE.finditer(decoded):
-                        run = m.group(1).decode().lower()
-                        starts = [0]
-                        if len(run) > 96:
-                            starts += list(range(0, len(run) - 63, 32))
-                            starts.append(len(run) - 64)
-                        for s in dict.fromkeys(starts):
-                            if s + 64 > len(run):
-                                continue
-                            cand = bytes.fromhex(run[s:s + 64])
-                            if cand in seen or not self._probable_key(cand):
-                                continue
-                            seen.add(cand)
-                            out.add((cand, None))
-                            if s + 96 <= len(run):
-                                out.add((cand, bytes.fromhex(run[s + 64: s + 96])))
-        finally:
-            _k32.CloseHandle(h)
-        return out
-
-    def _all_key_candidates(self) -> set:
-        """一次内存扫描，收集所有候选密钥材料（与账号无关）。"""
-        seen: set = set()
-        out: set = set()
-        for pid in self._find_weixin_pids():
-            try:
-                out |= self._collect_key_candidates(pid, seen)
-            except Exception:
-                continue
-        return out
-
-    def _keys_from_candidates(self, cands) -> Dict[str, bytes]:
-        """把候选材料对**当前 self._db_files** 逐个 HMAC 校验，返回可用密钥。
-
-        存储形式按库的实际布局决定：**先按标准形式（文件头 salt）校验**，通过就
-        存 32 字节裸密钥；只有标准形式验不过时（明文头库）才用候选自带的显式
-        salt 并存成 48 字节 key+salt。
-        顺序很关键：若先试显式 salt，标准库也会被存成 48 字节，解密时就会走
-        「明文头」分支，产出非 SQLite 文件（实测踩过：file is not a database）。
-        """
-        keys: Dict[str, bytes] = {}
-        for cand, salt in cands:
-            for rel, path, _ in self._db_files:
-                if rel in keys:
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        page1 = f.read(PAGE_SZ)
-                except OSError:
-                    continue
-                if _verify_enc_key(cand, page1):
-                    keys[rel] = cand                      # 标准库：32 字节
-                    break
-                if salt and _verify_enc_key(cand, page1, salt=salt):
-                    keys[rel] = cand + salt               # 明文头库：48 字节
-                    break
-        return keys
-
-    def _select_account_by_keys(self, cands) -> bool:
-        """用候选密钥给每个账号目录打分，选可用库最多的那个并切换。
-
-        这是“微信更新后选错账号”的根除手段：不再看 mtime，而看**能不能解开**。
-        返回是否发生了切换/改善。
-        """
-        if not cands:
-            return False
-        best = None
-        try:
-            dirs = _find_account_dirs(self.db_dir)
-        except Exception as exc:
-            wxlog.debug(f'枚举账号目录失败，跳过账号自愈：{exc!r}')
-            return False
-        for d in dirs:
-            acct = os.path.basename(d)
-            saved = (self.account, self.account_dir, self._db_files, self.workdir,
-                     self.keys_file, self._keys)
-            try:
-                self.account, self.account_dir = acct, d
-                self.workdir = os.path.join(tempfile.gettempdir(), "wechatauto_db", acct)
-                self.keys_file = os.path.join(self.workdir, "keys.json")
-                self._db_files = self._collect_db_files()
-                if not self._db_files:
-                    continue
-                merged = {}
-                if self.master_key:
-                    try:
-                        merged.update(self.derive_keys_from_master(self.master_key))
-                    except Exception:
-                        pass
-                merged.update(self._keys_from_candidates(cands))
-                ok = len(merged)
-                if ok and (best is None or ok > best[0]):
-                    best = (ok, acct, merged, list(self._db_files))
-            except Exception:
-                continue
-            finally:
-                (self.account, self.account_dir, self._db_files, self.workdir,
-                 self.keys_file, self._keys) = saved
-        if best is None:
-            return False
-        cur = sum(1 for rel, _, _ in self._db_files if self._key_works(rel))
-        if best[0] <= cur:
-            return False
-        ok, acct, keys, files = best
-        self.account = acct
-        self.account_dir = os.path.join(self.db_dir, acct)
-        self._keys, self._db_files = keys, files
-        self.workdir = os.path.join(tempfile.gettempdir(), "wechatauto_db", acct)
-        self.keys_file = os.path.join(self.workdir, "keys.json")
-        try:
-            os.makedirs(self.workdir, exist_ok=True)
-            self._save_keys()
-        except Exception:
-            pass
-        print("[wechatauto] 已按密钥校验选定账号目录: %s（%d/%d 个库可用密钥）"
-              % (acct, ok, len(files)), file=sys.stderr)
-        return True
-
-    def _find_weixin_pids(self) -> List[int]:
-        import subprocess
-
-        try:
-            r = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, encoding="gbk", errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError:
-            return []
-        # 中文 Windows 的 tasklist 输出是 GBK：不显式指定编码时，UTF-8 模式
-        # （-X utf8 / PYTHONUTF8=1）下解码失败会让 stdout 变成 None，
-        # “取密钥”这一步就会以 AttributeError 收场（已实测复现）。
-        pids = []
-        for line in (r.stdout or "").strip().splitlines():
-            parts = line.strip('"').split('","')
-            if len(parts) >= 2 and parts[1].isdigit():
-                pids.append(int(parts[1]))
-        return pids
-
-    def _extract_keys_pid(self, pid: int, tested: set) -> Dict[str, bytes]:
-        h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-        if not h:
-            return {}
-        try:
-            def read(addr: int, n: int):
-                buf = ctypes.create_string_buffer(n)
-                br = ctypes.c_size_t(0)
-                if _k32.ReadProcessMemory(h, ctypes.c_void_p(addr), buf, n, ctypes.byref(br)) and br.value:
-                    return buf.raw[: br.value]
-                return None
-
-            needles = self._find_bytes(h, read, CONFIG_CIPHER_NAME)
-            pairs = [
-                struct.pack("<Q", addr) + struct.pack("<Q", len(CONFIG_CIPHER_NAME))
-                for addr in needles
-            ]
-            keys: Dict[str, bytes] = {}
-            for pair in pairs:
-                for qaddr in self._find_bytes(h, read, pair):
-                    node = read(qaddr - 0x10, 0x50)
-                    if not node or len(node) < 0x40:
-                        continue
-                    if struct.unpack_from("<Q", node, 0x10)[0] not in needles:
-                        continue
-                    if struct.unpack_from("<Q", node, 0x18)[0] != len(CONFIG_CIPHER_NAME):
-                        continue
-                    config_ptr = struct.unpack_from("<Q", node, 0x28)[0]
-                    if not (0x10000 <= config_ptr < 0x800000000000):
-                        continue
-                    obj = read(config_ptr + 0x88, 0x28)
-                    if not obj or len(obj) < 0x18:
-                        continue
-                    data_ptr = struct.unpack_from("<Q", obj, 0x8)[0]
-                    data_len = struct.unpack_from("<Q", obj, 0x10)[0]
-                    if not (0 < data_len <= 1024 and 0x10000 <= data_ptr < 0x800000000000):
-                        continue
-                    blob = read(data_ptr, int(data_len))
-                    if not blob or len(blob) != data_len:
-                        continue
-                    decoded = bytes(
-                        v ^ CONFIG_XOR_MASK[i % len(CONFIG_XOR_MASK)]
-                        for i, v in enumerate(blob)
-                    )
-                    for m in HEX_LITERAL_RE.finditer(decoded):
-                        run = m.group(1).decode().lower()
-                        starts = [0]
-                        if len(run) > 96:
-                            starts += list(range(0, len(run) - 63, 32))
-                            starts.append(len(run) - 64)
-                        for s in dict.fromkeys(starts):
-                            if s + 64 > len(run):
-                                continue
-                            cand = bytes.fromhex(run[s:s + 64])
-                            if cand in tested or not self._probable_key(cand):
-                                continue
-                            tested.add(cand)
-                            # 96hex 形式：后 32 hex 是显式 salt（Raw Key with
-                            # Explicit Salt），与文件头 salt 都要尝试
-                            explicit = None
-                            if s + 96 <= len(run):
-                                explicit = bytes.fromhex(run[s + 64: s + 96])
-                            salt_choices = [None]
-                            if explicit:
-                                salt_choices.append(explicit)
-                            for salt_opt in salt_choices:
-                                for rel, path, _ in self._db_files:
-                                    if rel in keys:
-                                        continue
-                                    try:
-                                        with open(path, "rb") as f:
-                                            page1 = f.read(PAGE_SZ)
-                                    except OSError:
-                                        # 微信 checkpoint 期间文件可能被短暂替换/锁定，跳过该文件
-                                        continue
-                                    if _verify_enc_key(cand, page1, salt=salt_opt):
-                                        # 显式 salt 通过 → 存 key+salt（明文头模式）；
-                                        # 文件头 salt 通过 → 存裸 key
-                                        keys[rel] = cand + (salt_opt or b"")
-                                        break
-        finally:
-            _k32.CloseHandle(h)
-        return keys
-
     @staticmethod
     def _probable_key(b: bytes) -> bool:
         return (
@@ -1635,48 +606,21 @@ class WeChatDB:
             and b not in {b"\x00" * 32, b"\xff" * 32}
         )
 
-    @staticmethod
-    def _find_bytes(h, read, needle: bytes) -> List[int]:
-        hits = []
-        addr = 0
-        while True:
-            mbi = _MBI()
-            r = _k32.VirtualQueryEx(h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi))
-            if r == 0:
-                break
-            if (
-                mbi.State == 0x1000
-                and (mbi.Protect & 0xFF) & 0xE6
-                and not (mbi.Protect & 0x100)
-                and 0 < mbi.RegionSize < 0x10000000
-            ):
-                buf = read(mbi.BaseAddress or 0, mbi.RegionSize)
-                if buf:
-                    base = mbi.BaseAddress or 0
-                    pos = 0
-                    while True:
-                        pos = buf.find(needle, pos)
-                        if pos < 0:
-                            break
-                        hits.append(base + pos)
-                        pos += 1
-            addr = (mbi.BaseAddress or 0) + mbi.RegionSize
-        return hits
-
     def _stable_key_dirs(self) -> List[str]:
         """稳定密钥副本目录（不随 TEMP 清理而丢失）。
 
         TEMP 被清理/重置后密钥缓存就没了，而微信更新**不会重新加密 DB**，
         所以一份有效的缓存本可跨更新长期复用。优先用环境变量
-        ``WECHATAUTO_KEYS_DIR``，否则用 ``%LOCALAPPDATA%\\wechatauto_keys``。
+        ``WECHATAUTO_KEYS_DIR``，否则用
+        ``~/Library/Application Support/wechatauto_keys``。
         """
         dirs = []
         env = os.environ.get("WECHATAUTO_KEYS_DIR")
         if env:
             dirs.append(env)
-        base = os.environ.get("LOCALAPPDATA") or os.environ.get("USERPROFILE")
-        if base:
-            dirs.append(os.path.join(base, "wechatauto_keys"))
+        dirs.append(os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support",
+            "wechatauto_keys"))
         return dirs
 
     def _stable_key_file(self, account: Optional[str] = None) -> Optional[str]:
@@ -1743,65 +687,6 @@ class WeChatDB:
     WAL_HEADER_SZ = 32   # WCDB WAL 文件头
     WAL_FRAME_SZ = 4120  # 帧头 24 字节(大端 pgno + 校验等) + 4096 加密页
 
-    def _auto_diagnose_key_failure(self, rel: str) -> None:
-        """密钥缺失报错时的自动诊断，向 stderr 输出三项最常见根因：
-        1) Python 位数（32 位 Python 读不了 64 位微信进程内存）；
-        2) 微信进程读取权限（管理员权限不匹配 → OpenProcess 失败 → 0 密钥）；
-        3) 多账号目录与所选账号对比（选错账号 → 密钥验证不过）。
-        """
-        print("[wechatauto] 密钥诊断: '%s' 无可用密钥" % rel, file=sys.stderr)
-        bits = 64 if sys.maxsize > 2**32 else 32
-        if bits != 64:
-            print("[wechatauto]  >> 当前 Python 是 %d 位，而微信 4.x 是 64 位进程。"
-                  "请改用 64 位 Python（python -c \"import struct; print(struct.calcsize('P')*8)\" 应输出 64）"
-                  % bits, file=sys.stderr)
-        import subprocess as _sp
-        try:
-            r = _sp.run(
-                ["tasklist", "/FI", "IMAGENAME eq Weixin.exe", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, encoding="gbk", errors="replace",
-                creationflags=getattr(_sp, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError:
-            return
-        pids = []
-        for line in (r.stdout or "").strip().splitlines():
-            parts = line.strip('"').split('","')
-            if len(parts) >= 2 and parts[1].isdigit():
-                pids.append(int(parts[1]))
-        if not pids:
-            print("[wechatauto]  >> 未检测到 Weixin.exe 进程，请先登录微信并保持窗口打开",
-                  file=sys.stderr)
-            return
-        perms = []
-        for pid in pids:
-            h = _k32.OpenProcess(0x0010 | 0x0400, False, pid)
-            if not h:
-                err = ctypes.get_last_error()
-                perms.append((pid, False, err))
-            else:
-                _k32.CloseHandle(h)
-                perms.append((pid, True, 0))
-        blocked = [p for p, ok, err in perms if not ok]
-        if blocked:
-            print("[wechatauto]  >> 部分微信进程无法读取内存 (PID %s，错误码 %s)："
-                  "请用管理员身份运行 Python（若微信本身以管理员运行），"
-                  "或取消微信的\"以管理员身份运行\"后重新登录"
-                  % (", ".join(str(p) for p, _, _ in blocked),
-                     ", ".join(str(e) for _, _, e in blocked)),
-                  file=sys.stderr)
-        accounts = [
-            os.path.basename(d)
-            for d in _find_account_dirs(self.db_dir)
-        ]
-        if len(accounts) > 1:
-            print("[wechatauto]  >> 检测到多个微信账号目录: %s；当前自动选择: %s。"
-                  "若报错，请用 WeChatDB(account=\"当前登录账号\") 显式指定"
-                  % (", ".join(sorted(accounts)), self.account),
-                  file=sys.stderr)
-        print("[wechatauto] 密钥诊断完成，以上为自动检测结果。完整排查请运行 "
-              "python -m wechatauto.diagnose_keys", file=sys.stderr)
-
     def _build_lock_for(self, rel: str) -> threading.Lock:
         """按库文件取一把构建锁（注册表本身用一把小锁保护）。"""
         reg = getattr(self, "_build_locks", None)
@@ -1825,14 +710,11 @@ class WeChatDB:
         - 仅 WAL 追加了新帧 → 增量合并新帧（秒级）。
         """
         if rel not in self._keys:
-            self._auto_diagnose_key_failure(rel)
             raise RuntimeError(
-                "数据库无可用密钥: %s。请确认微信已登录且保持窗口打开。"
-                "常见原因：① 32 位 Python 读不了 64 位微信内存；"
-                "② 本脚本权限低于微信（微信以管理员运行时，脚本也要以管理员运行）；"
-                "③ 多账号机器选错账号（用 WeChatDB(account=\"当前登录账号\") 指定）。"
-                "仍复现请运行 python -m wechatauto.diagnose_keys 并把完整输出发给维护者。"
-                "也可删除密钥缓存强制重新提取后重试: %s"
+                "数据库无可用密钥: %s。请先正常退出微信后运行 "
+                "`python -m wechatauto.macos_keys` 提取密钥，"
+                "或用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
+                "环境变量 WECHATAUTO_KEYS_FILE 提供密钥。缓存: %s"
                 % (rel, self.keys_file)
             )
         src = self._db_path(rel)
@@ -2092,13 +974,6 @@ class WeChatDB:
             rel for rel, path, _ in current
             if rel not in self._keys or not self._key_works(rel)
         ]
-        if new_rels:
-            try:
-                extracted = self.extract_keys()
-                self._keys.update(extracted)
-                self._save_keys()
-            except Exception:
-                pass
         self.unkeyed = [
             rel for rel, _, _ in self._db_files if not self._key_works(rel)
         ]
@@ -2163,7 +1038,7 @@ class WeChatDB:
             for c in conns:
                 c.close()
             return []
-        # 只保留命中的连接，其余分片库立即关闭，避免 Windows 下删除缓存被占用
+        # 只保留命中的连接，其余分片库立即关闭，避免缓存文件被占用
         keep = {id(c) for c, _ in found}
         for c in conns:
             if id(c) not in keep:
@@ -3667,95 +2542,22 @@ class Listener:
         return False
 
 
-def _extract_path_from_config(content: str) -> Optional[str]:
-    """从配置内容中提取数据目录路径，兼容 JSON 字段 / 纯路径 / 任意文本。
-
-    微信 4.x 不同版本配置文件格式不一：有的是纯路径，有的是 JSON
-    （字段如 dataDir / fileSavePath）。这里统一兜底提取第一个 Windows 路径。
-    """
-    content = (content or "").strip().lstrip("\ufeff")
-    if not content:
-        return None
-    try:
-        obj = json.loads(content)
-        if isinstance(obj, dict):
-            for key in ("dataDir", "data_dir", "fileSavePath", "savePath",
-                        "path", "defaultFileSavePath"):
-                v = obj.get(key)
-                if isinstance(v, str) and v.strip():
-                    return v.strip()
-        elif isinstance(obj, list):
-            for item in obj:
-                if isinstance(item, str) and re.match(r"^[A-Za-z]:[\\/]", item):
-                    return item
-    except Exception:
-        pass
-    if re.match(r"^[A-Za-z]:[\\/]", content):
-        return content
-    m = re.search(r"[A-Za-z]:[\\/][^\s\x00-\x1f\"']+", content)
-    if m:
-        return _abs_root(m.group(0))        # 不能用 rstrip：'d:\\' 会变成 'd:'（盘符相对）
-    return None
-
-
-def _config_candidates() -> List[str]:
-    """可能的微信 4.x 配置目录（按新旧版本与 32/64 位安装差异）。"""
-    out = []
-    for env in ("APPDATA", "LOCALAPPDATA"):
-        base = os.environ.get(env, "")
-        if base:
-            out.extend([
-                os.path.join(base, "Tencent", "xwechat"),
-                os.path.join(base, "Tencent", "xwechat", "config"),
-                os.path.join(base, "Tencent", "WeChat"),
-            ])
-    return out
-
-
-def _registry_data_dirs() -> List[str]:
-    """从注册表读取可能指向数据目录的值（用户自定义保存位置时补充来源）。"""
-    import winreg
-    dirs = []
-    for hive, sub in (
-        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\xwechat"),
-        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\xwechat\config"),
-        (winreg.HKEY_CURRENT_USER, r"Software\Tencent\WeChat"),
-    ):
-        try:
-            key = winreg.OpenKey(hive, sub)
-        except OSError:
-            continue
-        try:
-            i = 0
-            while True:
-                try:
-                    name, data, _ = winreg.EnumValue(key, i)
-                except OSError:
-                    break
-                i += 1
-                if not isinstance(data, str) or not data.strip():
-                    continue
-                low = name.lower()
-                if "path" in low or "dir" in low or "save" in low:
-                    dirs.append(data.strip())
-        finally:
-            winreg.CloseKey(key)
-    return dirs
+def _macos_data_roots() -> List[str]:
+    """macOS 微信 4.x 的默认数据根目录（沙盒容器内 xwechat_files）。"""
+    home = os.path.expanduser("~")
+    container = os.path.join(
+        home, "Library", "Containers", "com.tencent.xinWeChat", "Data",
+        "Documents")
+    return [
+        container,                                  # 含 xwechat_files 子目录
+        os.path.join(container, "xwechat_files"),   # 直接是账号目录父级
+        os.path.join(home, "Library", "Application Support",
+                     "com.tencent.xinWeChat"),
+    ]
 
 
 def _abs_root(path: str) -> str:
-    """把目录路径规范化成绝对路径，尤其修好「盘符根目录」这一类。
-
-    以前这里用 ``rstrip("\\\\/")`` 去掉尾分隔符，于是 ``d:\\`` 变成 ``d:`` ——
-    而 ``d:`` 在 Windows 上是**盘符相对路径**（相对该盘当前目录），
-    ``os.path.join('d:', 'xwechat_files')`` 得到 ``d:xwechat_files``，会按进程在
-    D 盘的当前目录解析：从 ``D:\\`` 启动恰好对，从 ``D:\\某个子目录`` 启动就找错地方
-    （issue #32）。normpath 保留根目录语义；再补一手「只写了盘符没写分隔符」的输入。
-    """
-    p = os.path.normpath(path or "")
-    if re.match(r"^[A-Za-z]:$", p):          # "d:" 这种盘符相对写法
-        p = p + os.sep
-    return p
+    return os.path.abspath(os.path.normpath(path or ""))
 
 
 def _locate_account_root(root: Optional[str]) -> Optional[str]:
@@ -3791,56 +2593,29 @@ def _locate_account_root(root: Optional[str]) -> Optional[str]:
     return None
 
 
-def _windows_documents_dir() -> Optional[str]:
-    """读取 Windows 当前「文档」目录，兼容共享盘及文件夹重定向。"""
-    try:
-        from pywintypes import error as ShellError
-        from win32com.shell import shell
-    except ImportError:
-        return None
-    try:
-        return shell.SHGetKnownFolderPath(shell.FOLDERID_Documents)
-    except (ShellError, OSError):
-        return None
-
-
 def auto_detect_db_dir() -> Optional[str]:
-    """自动定位微信 4.x 数据目录（不同电脑存储位置不同）。
+    """自动定位 macOS 微信 4.x 数据目录。
 
-    探测顺序：
-      1. 微信配置文件（%APPDATA%/%LOCALAPPDATA%，支持 JSON/纯路径/任意文本）；
-      2. 注册表；
-      3. Windows 当前「文档」目录，再回退到用户目录下的 Documents 和用户主目录。
+    优先探测容器默认目录
+    ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files``，
+    再回退到 ``~/Documents`` 和用户主目录。
     """
-    # 1) 配置文件
-    for cfg_dir in _config_candidates():
-        if not os.path.isdir(cfg_dir):
-            continue
-        for fp in glob.glob(os.path.join(cfg_dir, "*")):
-            if os.path.isdir(fp):
-                continue
-            try:
-                raw = open(fp, "r", encoding="utf-8").read(8192)
-            except (UnicodeDecodeError, OSError):
-                try:
-                    raw = open(fp, "r", encoding="gbk").read(8192)
-                except (UnicodeDecodeError, OSError):
-                    continue
-            path = _extract_path_from_config(raw)
-            if not path:
-                continue
-            hit = _locate_account_root(path)
-            if hit:
-                return hit
-    # 2) 注册表
-    for p in _registry_data_dirs():
-        hit = _locate_account_root(p)
+    for root in _macos_data_roots():
+        hit = _locate_account_root(root)
         if hit:
             return hit
-    # 3) 常见默认目录兜底
-    userprofile = os.environ.get("USERPROFILE", "")
-    documents = _windows_documents_dir()
-    for base in (documents, os.path.join(userprofile, "Documents"), userprofile):
+    # 容器可 stat 但不可 listdir → macOS TCC 未授予「完全磁盘访问权限」
+    probe = _macos_data_roots()[0]
+    if os.path.exists(probe):
+        try:
+            os.listdir(probe)
+        except OSError as exc:
+            wxlog.warning(
+                "无法读取微信数据目录 %s（%s）。请在「系统设置 → 隐私与安全性 → "
+                "完全磁盘访问权限」中勾选当前终端/Python 应用后重试。",
+                probe, exc)
+    home = os.path.expanduser("~")
+    for base in (os.path.join(home, "Documents"), home):
         hit = _locate_account_root(base)
         if hit:
             return hit

@@ -18,15 +18,15 @@
     from wechatauto.auto_download import AutoFileDownloader
 
     db = WeChatDB()
-    auto = AutoFileDownloader(db, save_dir=r'D:\\downloads',
+    auto = AutoFileDownloader(db, save_dir="/tmp/downloads",
                               users=None,          # None = 监听全部会话
                               types=(49,))         # 只下文件；可加 3/34/43
     auto.run_forever()               # Ctrl+C 退出；或 auto.start_async()
 
 命令行::
 
-    python -m wechatauto.auto_download --save D:\\downloads
-    python -m wechatauto.auto_download --chat 兔仔仔 --chat filehelper --types file,image
+    python -m wechatauto.auto_download --save /tmp/downloads
+    python -m wechatauto.auto_download --chat 文件传输助手 --types file,image
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ TYPE_NAMES = {v: k for k, v in TYPE_IDS.items()}
 
 
 def _safe_component(name: str) -> str:
-    """把会话名转成合法目录名（Windows 保留字符剔除）。"""
+    """把会话名转成合法目录名（剔除路径分隔符等非法字符）。"""
     name = (name or "unknown").strip()
     name = re.sub(r'[\\/:*?"<>|]', "_", name)
     return name[:80] or "unknown"
