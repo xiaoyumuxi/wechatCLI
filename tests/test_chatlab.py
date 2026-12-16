@@ -321,6 +321,40 @@ class TestStreamingAndSync(unittest.TestCase):
             self.assertEqual(len(client.imports), 2)
             self.assertEqual(len(client.imports[1][1]["messages"]), 4)
 
+    def test_merged_state_maps_sender_and_skips_meta(self):
+        db1 = _FakeDB()
+        self._seed(db1)
+        client = _FakeClient()
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = os.path.join(tmp, "state.json")
+            chatlab.sync(db1, client, state_path=state_path,
+                         launch_chatlab=False)
+            db2 = _FakeDB()
+            db2.account = "wxid_second_account_abcd"
+            self._seed(db2)
+            chatlab.sync(db2, client, state_path=state_path,
+                         launch_chatlab=False)
+            state = chatlab.load_state(state_path)
+            old = state["chats"]["room@chatroom"]
+            new_key = "wxid_second_account_abcd::room@chatroom"
+            new = state["chats"][new_key]
+            new["session_id"] = old["session_id"]
+            new["merge"] = {
+                "senders": {"wxid_b": "wxid_a"},
+                "account_names": {"wxid_b": "统一昵称"},
+            }
+            chatlab.save_state(state, state_path)
+
+            db2.add(0, 115, 1, 300, 2, 300, "wxid_b:\n合并新消息")
+            chatlab.sync(db2, client, state_path=state_path,
+                         launch_chatlab=False)
+            session_id, payload = client.imports[-1]
+            self.assertEqual(session_id, old["session_id"])
+            self.assertEqual(set(payload.keys()), {"messages"})
+            msg = payload["messages"][0]
+            self.assertEqual(msg["sender"], "wxid_a")
+            self.assertEqual(msg["accountName"], "统一昵称")
+
     def test_adopt_existing_file_import_session(self):
         db = _FakeDB()
         self._seed(db)

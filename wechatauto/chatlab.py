@@ -888,6 +888,10 @@ class Syncer:
         initial_members = build_members(
             self.db, user, is_group, self.nick_map, self.self_info)
         meta = _session_meta(user, name, self.self_wxid)
+        merge_cfg = entry.get("merge") or {}
+        sender_map = merge_cfg.get("senders") or {}
+        name_map = merge_cfg.get("account_names") or {}
+        merged = bool(merge_cfg)
         first_batch = True
         batch: List[dict] = []
         batch_new_members: List[dict] = []
@@ -902,16 +906,17 @@ class Syncer:
             if not batch:
                 return
             payload = {"messages": batch}
-            if first_batch:
-                payload["chatlab"] = {
-                    "version": CHATLAB_FORMAT_VERSION,
-                    "exportedAt": int(time.time()),
-                    "generator": "wechatauto %s" % _version(),
-                }
-                payload["meta"] = meta
-                payload["members"] = initial_members + batch_new_members
-            elif batch_new_members:
-                payload["members"] = batch_new_members
+            if not merged:
+                if first_batch:
+                    payload["chatlab"] = {
+                        "version": CHATLAB_FORMAT_VERSION,
+                        "exportedAt": int(time.time()),
+                        "generator": "wechatauto %s" % _version(),
+                    }
+                    payload["meta"] = meta
+                    payload["members"] = initial_members + batch_new_members
+                elif batch_new_members:
+                    payload["members"] = batch_new_members
             resp = self.client.import_batch(session_id, payload)
             batch_info = resp.get("batch") or {}
             total_written += int(batch_info.get("writtenCount") or 0)
@@ -944,7 +949,15 @@ class Syncer:
                 self.nick_map, initial_members):
             if batch and len(batch) >= self.batch_size and sort_seq != last_seq:
                 flush()
-            if new_member:
+            if merged:
+                orig_sender = msg.get("sender") or ""
+                if orig_sender in sender_map:
+                    msg["sender"] = sender_map[orig_sender]
+                if orig_sender in name_map:
+                    msg["accountName"] = name_map[orig_sender]
+                elif msg.get("sender") in name_map:
+                    msg["accountName"] = name_map[msg["sender"]]
+            elif new_member:
                 batch_new_members.append(new_member)
             batch.append(msg)
             last_seq = sort_seq

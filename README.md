@@ -131,6 +131,7 @@ printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | .venv/bin/python -m 
 - 已由文件导入且同名同类型的微信会话会被沿用（消息数一致时直接从当前最大 `sort_seq` 续跑），不会产生重复会话；孤儿 `Msg_<md5>` 群聊表会从消息内容反推 `@chatroom` 后正常导入。
 - 日常增量按 `sort_seq` 游标只取新消息；同一秒的多条消息不会被批次拆开，提交一批才推进游标，中断后可安全续跑。
 - 多账号隔离：微信账号密钥按目录分别保存在 `~/Library/Application Support/wechatauto_keys/<账号目录>.json`，每个账号首次登录提取一次；状态文件会记录 `legacy_account`，历史首账号沿用 `wechat_<username>` 会话 ID 与裸键，其他账号使用 `wechat_<账号目录>_<username>` 和 `<账号目录>::<username>` 状态键，避免共同好友/群聊跨账号串会话。日常定时任务同步当前最近活跃账号；也可手动 `chatlab sync --account <账号目录>`。
+- 合并会话：状态项可用 `merge.senders` / `merge.account_names` 把不同微信号的自身映射到同一 owner、统一联系人账号名；后续增量同步沿用映射并跳过 `meta/members` 覆盖，避免拆回多个会话。
 - macOS TCC 不允许 LaunchAgent 直接运行 Python 读取微信容器；安装定时任务时会生成一次性 runner（`~/.local/bin/wechatauto-chatlab-sync`），由已获完全磁盘访问权限的 Ghostty 以 1×1 透明窗口执行后自动关闭。没有 Ghostty 时回退为直接运行 Python，届时需把 `.venv/bin/python` 加入「完全磁盘访问权限」。
 
 不带子命令时进入交互菜单（中文别名也支持：`体检` / `会话` / `消息` / `导出` / `图片` / `朋友圈` / `监听`）。
@@ -181,7 +182,7 @@ media.download_media(username, local_id=123, save_dir="/tmp/out")
 ## 测试
 
 ```bash
-# Python：94 个离线测试
+# Python：95 个离线测试
 .venv/bin/python -m unittest discover -s tests -v
 
 # Go/Viva UI：RPC 客户端、分页缓存、无头渲染测试
