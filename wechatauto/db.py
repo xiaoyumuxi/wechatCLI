@@ -1245,6 +1245,75 @@ class WeChatDB:
         rows.sort(key=lambda r: r["sort_seq"], reverse=True)
         return [self._msg_row_to_dict(r, maps) for r in rows[offset:offset + limit]]
 
+    def get_messages_before(self, user: str, before=None, limit: int = 50) -> List[dict]:
+        """游标分页：取比 ``before`` 更早的消息（按 sort_seq 降序，跨分片稳定顺序）。
+
+        ``before`` 为 ``(sort_seq, shard, local_id)``（上一页最后一条的
+        sort_seq/shard/local_id），``None`` 表示从最新一页开始。相比
+        :meth:`get_messages` 的 offset 分页，每个分片始终只取 ``LIMIT limit``，
+        深翻历史不再随 offset 线性变慢，也不会因分片内 ``LIMIT offset+limit``
+        把大量旧行读进 Python。分片间顺序与 :meth:`get_messages` 一致：
+        sort_seq 降序；相同 sort_seq 先按分片顺序、再按 local_id 升序。
+        """
+        limit = int(limit)
+        if limit <= 0:
+            return []
+        if before is None:
+            return self.get_messages(user, limit=limit, offset=0)
+        try:
+            before_seq = int(before[0])
+            before_shard = str(before[1])
+            before_local = int(before[2])
+        except (TypeError, ValueError, IndexError):
+            return self.get_messages(user, limit=limit, offset=0)
+
+        rank_map = {
+            rel.replace(os.sep, "__"): i
+            for i, rel in enumerate(self._message_dbs())
+        }
+        cursor_rank = rank_map.get(before_shard)
+
+        def build(tables):
+            maps = self._shard_maps(tables)
+            rows = []
+            for idx, (conn, table) in enumerate(tables):
+                shard = self._shard_label(conn)
+                rank = rank_map.get(shard, idx)
+                if cursor_rank is None or rank < cursor_rank:
+                    sql_ext, params = "WHERE sort_seq < ?", (before_seq,)
+                elif rank == cursor_rank:
+                    sql_ext = ("WHERE (sort_seq < ? OR "
+                               "(sort_seq = ? AND local_id > ?))")
+                    params = (before_seq, before_seq, before_local)
+                else:
+                    sql_ext, params = "WHERE sort_seq <= ?", (before_seq,)
+                try:
+                    rows += conn.execute(
+                        "SELECT local_id, local_type, real_sender_id, create_time, "
+                        "message_content, source, packed_info_data, compress_content, "
+                        "server_id, sort_seq, ? AS shard FROM %s %s %s LIMIT %d" % (
+                            table, sql_ext, self._MSG_ORDER_DESC, limit),
+                        (shard,) + params,
+                    ).fetchall()
+                except sqlite3.DatabaseError as exc:
+                    if _is_malformed(exc):
+                        raise
+                    self._warn_once(
+                        ("shard", shard, type(exc).__name__),
+                        "分片 %s 读取失败(%s: %s)，本轮结果不含该分片",
+                        shard or "?", type(exc).__name__, str(exc)[:120])
+                    continue
+            return rows, maps
+
+        got = self._run_msg_query(user, build)
+        if not got:
+            return []
+        rows, maps = got
+        if not rows:
+            return []
+        rows.sort(key=lambda r: r["sort_seq"], reverse=True)
+        return [self._msg_row_to_dict(r, maps) for r in rows[:limit]]
+
     def get_voice_rows(self, user: str, limit: int = 500,
                        local_id: Optional[int] = None) -> List[dict]:
         """语音消息（``local_type=34``）的原始行，额外带 ``download_status``。
@@ -1993,8 +2062,12 @@ class WeChatDB:
             "sort_seq": r["sort_seq"],
         }
 
-    def list_message_chats(self) -> List[dict]:
-        """所有含消息的会话（md5、用户名、昵称、消息数）"""
+    def list_message_chats(self, include_count: bool = True) -> List[dict]:
+        """所有含消息的会话（md5、用户名、昵称、消息数）。
+
+        ``include_count=False`` 跳过逐表 ``count(*)`` 全表扫描（建索引/列表
+        只需要用户名时用，1GB+ 消息库可省数秒），此时 ``message_count`` 为 None。
+        """
         tables: Dict[str, int] = {}
         for rel in self._message_dbs():
             conn = self._open(rel)
@@ -2004,6 +2077,9 @@ class WeChatDB:
                 )
                 for t in rows:
                     key = t[0][4:]
+                    if not include_count:
+                        tables.setdefault(key, 0)
+                        continue
                     try:
                         cnt = conn.execute(
                             "SELECT count(*) FROM %s" % t[0]
@@ -2022,9 +2098,10 @@ class WeChatDB:
                 "md5": md5,
                 "username": user,
                 "name": nicks.get(user, user),
-                "message_count": cnt,
+                "message_count": cnt if include_count else None,
             })
-        out.sort(key=lambda x: -x["message_count"])
+        if include_count:
+            out.sort(key=lambda x: -(x["message_count"] or 0))
         return out
 
     def export_history(

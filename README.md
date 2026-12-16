@@ -10,6 +10,7 @@ macOS 微信 4.x 本地数据读取库：SQLCipher 数据库解密、会话/消�
 - Python 3.9+
 - 给运行 Python 的终端/应用授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）
 - 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）
+- 桌面 UI（可选）：Go 1.26+（自动拉取 `github.com/vivaui/viva v0.6.12`）
 
 ## 安装
 
@@ -42,6 +43,39 @@ python3 -m venv .venv
 已在微信 Mac 4.2.1（arm64）实测：23/23 个库通过校验。
 
 也可以显式提供密钥：`WeChatDB(keys_file="/path/keys.json")`、`WeChatDB(master_key="<64位hex>")` 或环境变量 `WECHATAUTO_KEYS_FILE=/path/keys.json`（格式：`{"<db相对路径>": "<64位hex>"}`）。
+
+## 桌面 UI（Viva）
+
+仓库内 `ui/` 是基于 [Viva](https://github.com/vivaui/viva) 的原生 macOS 只读桌面端：
+
+```bash
+cd ui
+go run .
+# 或 go build -o /tmp/wechatauto-ui . && /tmp/wechatauto-ui
+```
+
+- 启动时自动拉起 Python sidecar：`<repo>/.venv/bin/python -m wechatauto serve`（可用 `WECHATAUTO_PYTHON` 覆盖，`WECHATAUTO_SERVE_ARGS` 传额外参数如 `--account wxid_... --workers 4`）。
+- 三栏布局：左侧导航（会话 / 朋友圈 / 设置）、会话列表、消息时间线、右侧会话详情与导出。
+- 性能设计：`ui.List` 虚拟列表；消息首屏只加载 50 条，按需“加载更早”；每会话缓存上限 2000 条、最多缓存 8 个会话（LRU）；搜索 250ms 防抖；切换会话用 generation 丢弃过期响应；长文本/XML 在 UI 层清洗成可读摘要。
+- 搜索：首次启动后台建立本地 FTS5 trigram 索引（默认每会话最近 1000 条，约 22s / 8.5 万条；索引位于 `~/Library/Application Support/wechatauto-macos/index.db`），也可在“设置”或搜索结果页手动重建。
+- 媒体：图片/语音/视频/文件只从本机缓存解密，不驱动微信界面；可保存并“打开”。原图/界面发送/朋友圈互动仍不在 macOS 版范围。
+
+### JSON-RPC sidecar 协议
+
+UI 与 Python 之间使用 stdio 上的按行 JSON-RPC 2.0（stdout 只有 JSON，日志走 stderr）：
+
+```bash
+printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | .venv/bin/python -m wechatauto serve
+```
+
+支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`（支持 `cursor=[sort_seq, shard, local_id]` 深翻不退化）、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.*`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`；事件通知包括 `message.new`、`keys.progress`、`export.progress`、`listener.status`。
+
+### 性能相关实现
+
+- 消息分页：新增 `WeChatDB.get_messages_before()` 游标分页，每个分片始终 `LIMIT limit`，深翻历史不随 offset 线性变慢；`messages.page` 返回 `next_cursor`，UI 优先用游标。
+- 会话枚举：`list_message_chats(include_count=False)` 跳过逐表 `count(*)`，实测 369 个会话从 3.07s 降到 0.038s。
+- 搜索索引：只索引清洗后的可搜索文本（跳过图片/语音/视频/表情 XML），默认每会话最近 1000 条；SQLite WAL + 1000 行批量事务；FTS5 trigram 查询 10 条实测 2–7ms。长期未变化会话增量更新直接跳过。
+- DB 缓存：同一 sidecar 复用 `WeChatDB`，解密结果/图片密钥缓存复用；快请求与慢请求分线程池，慢操作不堵会话列表/消息翻页。
 
 ## 命令行
 
@@ -121,10 +155,14 @@ media.download_media(username, local_id=123, save_dir="/tmp/out")
 ## 测试
 
 ```bash
+# Python：82 个离线测试
 .venv/bin/python -m unittest discover -s tests -v
+
+# Go/Viva UI：RPC 客户端、分页缓存、无头渲染测试
+cd ui && go test ./... && go vet ./... && go build ./...
 ```
 
-离线测试覆盖：SQLCipher 页 1 HMAC 校验、密钥缓存封装、消息内容格式化、媒体文件类型/身份、图片密钥探针等。
+离线测试覆盖：SQLCipher 页 1 HMAC 校验、密钥缓存封装、消息内容格式化、媒体文件类型/身份、图片密钥探针、RPC 协议、FTS5 搜索索引等。
 
 ## 致谢与许可
 

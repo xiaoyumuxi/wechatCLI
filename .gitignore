@@ -34,3 +34,8 @@ memory/
 
 # runtime scratch
 tmp_sns_mapping/
+
+# UI build artifacts
+/ui/ui
+/ui/wechatauto-ui
+/ui/*.test

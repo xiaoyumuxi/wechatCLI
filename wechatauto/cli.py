@@ -258,6 +258,20 @@ def cmd_listen(args):
     return 0
 
 
+def cmd_serve(args):
+    """启动 JSON-RPC 2.0 stdio sidecar：stdout 只输出 JSON 行。"""
+    try:
+        from wechatauto.param import WxParam
+        WxParam.ENABLE_FILE_LOGGER = False
+    except Exception:
+        pass
+    from wechatauto import rpc
+    # rpc.serve 会复制原始 stdout 文件描述符并把 sys.stdout 导向 stderr，
+    # 避免日志/print 污染协议输出。
+    return rpc.serve(account=args.account, workers=args.workers,
+                     python=args.python)
+
+
 def cmd_moments(args):
     db = _db()
     from wechatauto import MomentDB
@@ -325,6 +339,14 @@ def build_parser():
     s.add_argument("--limit", type=int, default=10)
     s.add_argument("--me", action="store_true", help="只看自己发的")
     s.add_argument("--json", action="store_true")
+
+    s = add("serve", cmd_serve,
+            "以 JSON-RPC 2.0 stdio sidecar 方式运行（stdout 只输出 JSON）")
+    s.add_argument("--account", help="指定微信账号目录名（默认自动选最近活跃账号）")
+    s.add_argument("--workers", type=int, default=4,
+                   help="并发工作线程数（默认 4）")
+    s.add_argument("--python", default=None,
+                   help="密钥提取子进程使用的 Python（默认当前解释器）")
     return p
 
 
