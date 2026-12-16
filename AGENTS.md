@@ -8,13 +8,15 @@ macOS-only **read-only** library for the **WeChat 4.x desktop client** (not web)
 - **RPC sidecar**: `rpc.py` serves newline-delimited JSON-RPC 2.0 on stdio (`python -m wechatauto serve`), stdout exclusively JSON, fast/slow thread pools, persistent `WeChatDB`, 2s TTL caches, listener/keys/export events.
 - **Search index**: `search_index.py` owns `~/Library/Application Support/wechatauto-macos/index.db` (FTS5 trigram); default window is recent 1000 messages/chat, content is cleaned (no media XML), batched WAL transactions; rebuild is atomic temp-file swap.
 - **Viva UI**: `ui/` is a Go module pinned to `github.com/vivaui/viva v0.6.12`, read-only three-pane app; virtualized `ui.List`, bounded 2000-row / 8-chat LRU timeline cache, cursor pagination via `messages.page` `next_cursor`, debounced search, background index build.
+- **ChatLab sync**: `chatlab.py` streams decrypted message shards and pushes to ChatLab's local Push API (`POST /api/v1/imports/:sessionId`) in chronological batches, tracks per-chat `sort_seq` watermarks in `~/Library/Application Support/wechatauto-macos/chatlab_sync.json`; CLI entry is `wechatauto chatlab sync|status|schedule` (`--chat`, `--full`). Daily LaunchAgent `com.wechatauto.chatlab-sync` runs via a Ghostty one-shot wrapper (Ghostty has TCC Full Disk Access; direct launchd Python is denied). Token is read from `~/.chatlab/settings/api-server.json` or `CHATLAB_API_TOKEN`.
 - **Key files**: `~/Library/Application Support/wechatauto_keys/<account>.json` (`0600`, plaintext JSON map `rel -> hex`), overridable with `WECHATAUTO_KEYS_DIR`; explicit `keys_file=` / `master_key=` / `WECHATAUTO_KEYS_FILE` also supported.
 - **Platform**: macOS only. `wechatauto/__init__.py` is lazy (`__getattr__`). Removed Windows UI/send/UIA/Win32 modules by design.
 
 ## Running / verifying
 - Install: `.venv/bin/python -m pip install -e .` (deps: Pillow, colorama, cryptography, imageio-ffmpeg, zstandard).
-- Offline tests: `.venv/bin/python -m unittest discover -s tests -v` (82 tests: pure logic + media fixtures + RPC + FTS5; no live WeChat needed). UI: `cd ui && go test ./... && go vet ./... && go build ./...`.
-- Live read check: `.venv/bin/python -m wechatauto doctor` → expect `数据库密钥：N/N 个库可解密`; then `sessions` / `messages` / `moments`.
+- Offline tests: `.venv/bin/python -m unittest discover -s tests -v` (93 tests: pure logic + media fixtures + RPC + FTS5 + ChatLab conversion/sync; no live WeChat needed). UI: `cd ui && go test ./... && go vet ./... && go build ./...`.
+ - Live read check: `.venv/bin/python -m wechatauto doctor` → expect `数据库密钥：N/N 个库可解密`; then `sessions` / `messages` / `moments`.
+ - Live ChatLab check: ChatLab API enabled (Settings → ChatLab API), then `.venv/bin/python -m wechatauto chatlab status`; manual incremental sync `.venv/bin/python -m wechatauto chatlab sync`; schedule `.venv/bin/python -m wechatauto chatlab schedule --install --time 05:00` (verify with `launchctl print gui/$(id -u)/com.wechatauto.chatlab-sync`). Logs: `~/Library/Logs/wechatauto-chatlab-sync.log`.
 - Live key extraction (quits/relaunches WeChat): `.venv/bin/python -m wechatauto.macos_keys` — verified 23/23 DBs on WeChat 4.2.1 arm64.
 - Reading the WeChat container needs Full Disk Access for the terminal/Python app (TCC). If `auto_detect_db_dir()` returns `None`, check that first.
 - `macos_keys.py` uses `/usr/bin/python3` + `PYTHONPATH=$(/usr/bin/lldb -P)`; it avoids importing the package so it works without the venv.

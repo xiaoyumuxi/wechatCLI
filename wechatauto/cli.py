@@ -290,6 +290,114 @@ def cmd_moments(args):
     return 0
 
 
+def _parse_hhmm(value):
+    try:
+        hh, mm = value.strip().split(":", 1)
+        hour, minute = int(hh), int(mm)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+        return hour, minute
+    except Exception:
+        raise SystemExit(_die("时间格式应为 HH:MM，例如 05:00"))
+
+
+def _print_chatlab_result(res, verbose):
+    if not verbose and not res.get("scan") and not res.get("written"):
+        return
+    label = res.get("name") or res.get("user") or ""
+    print("[%s/%s] %s：新扫 %d，写入 %d，去重 %d"
+          % (res.get("index"), res.get("total"), label,
+             res.get("scan") or 0, res.get("written") or 0,
+             res.get("duplicate") or 0))
+
+
+def cmd_chatlab(args):
+    """ChatLab Push 导入 / 日常增量 / 定时任务管理。"""
+    from wechatauto import chatlab
+
+    cfg = chatlab.load_api_config(args.config)
+
+    if args.action == "status":
+        if not cfg["token"]:
+            return _die("没有 ChatLab API Token：请在 ChatLab「设置 → "
+                        "ChatLab API」开启服务")
+        client = chatlab.ChatLabClient(cfg["token"], cfg["base_url"])
+        try:
+            st = client.wait_ready(launch=not args.no_ensure)
+            sessions = client.list_sessions()
+        except chatlab.ChatLabError as exc:
+            return _die("ChatLab API 不可用：%s" % exc)
+        state = chatlab.load_state(args.state or chatlab.STATE_PATH)
+        print("ChatLab API：%s %s @ %s"
+              % (st.get("name"), st.get("version"), cfg["base_url"]))
+        print("会话：%d 个 | 已记录游标：%d 个 | 状态文件：%s"
+              % (len(sessions), len(state.get("chats") or {}),
+                 args.state or chatlab.STATE_PATH))
+        return 0
+
+    if args.action == "schedule":
+        if args.uninstall:
+            chatlab.uninstall_schedule()
+            print("已卸载每日同步任务 %s" % chatlab.LAUNCH_LABEL)
+            return 0
+        hour, minute = _parse_hhmm(args.time)
+        if args.install:
+            path = chatlab.install_schedule(
+                hour=hour, minute=minute, python=args.python)
+            print("已安装每日 %02d:%02d 同步任务 → %s"
+                  % (hour, minute, path))
+            return 0
+        import plistlib
+        payload = chatlab.schedule_plist(
+            hour=hour, minute=minute, python=args.python)
+        print(plistlib.dumps(payload).decode("utf-8"))
+        return 0
+
+    # sync（默认）：首次自动全量导入，已有游标的会话只推新增消息
+    if not cfg["token"]:
+        return _die("没有 ChatLab API Token：请在 ChatLab「设置 → "
+                    "ChatLab API」开启服务（Token 在 %s）"
+                    % chatlab.CHATLAB_CONFIG)
+    db = _db()
+    users = None
+    if args.chat:
+        user, _display = resolve_chat(db, args.chat)
+        if not user:
+            return _die("找不到会话：%s" % args.chat)
+        users = [user]
+    client = chatlab.ChatLabClient(cfg["token"], cfg["base_url"])
+    import time
+    last_progress = [0.0]
+
+    def progress(info):
+        now = time.time()
+        if info.get("batch") == 1 or now - last_progress[0] >= 5.0:
+            last_progress[0] = now
+            print("  … %s：扫描 %d，写入 %d，去重 %d（已提交 %d 批）"
+                  % (info.get("name"), info.get("scanned"),
+                     info.get("written"), info.get("duplicate"),
+                     info.get("batch")), flush=True)
+
+    try:
+        summary = chatlab.sync(
+            db, client, users=users,
+            state_path=args.state or chatlab.STATE_PATH,
+            full=args.full, batch_size=args.batch_size,
+            progress=None if args.json else progress,
+            launch_chatlab=not args.no_ensure)
+    except chatlab.ChatLabError as exc:
+        return _die("同步失败：%s" % exc)
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+    for res in summary.get("results") or []:
+        _print_chatlab_result(res, args.verbose)
+    print("完成：%d 个会话，扫描 %d 条，写入 %d 条，去重 %d 条"
+          % (summary.get("chats") or 0, summary.get("scanned") or 0,
+             summary.get("written") or 0, summary.get("duplicate") or 0))
+    return 0
+
+
 # ------------------------------------------------------------------ 装配
 def build_parser():
     p = argparse.ArgumentParser(
@@ -339,6 +447,32 @@ def build_parser():
     s.add_argument("--limit", type=int, default=10)
     s.add_argument("--me", action="store_true", help="只看自己发的")
     s.add_argument("--json", action="store_true")
+
+    s = add("chatlab", cmd_chatlab,
+            "把聊天记录导入/同步到 ChatLab（支持每日定时任务）")
+    s.add_argument("action", nargs="?", default="sync",
+                   choices=["sync", "status", "schedule"],
+                   help="sync=首次全量+增量（默认）；status=查看状态；"
+                        "schedule=每日 LaunchAgent")
+    s.add_argument("--chat", help="只同步某个会话（名字/备注/wxid/群号）")
+    s.add_argument("--full", action="store_true",
+                   help="忽略已有游标重新全量推送（ChatLab 会去重）")
+    s.add_argument("--state", help="游标状态文件路径")
+    s.add_argument("--batch-size", type=int, default=5000,
+                   help="每批推送消息数（默认 5000）")
+    s.add_argument("--no-ensure", action="store_true",
+                   help="API 连不上时不自动启动 ChatLab")
+    s.add_argument("--config", help="ChatLab api-server.json 路径")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--verbose", action="store_true")
+    s.add_argument("--install", action="store_true",
+                   help="schedule：安装每日定时任务")
+    s.add_argument("--uninstall", action="store_true",
+                   help="schedule：卸载每日定时任务")
+    s.add_argument("--time", default="05:00",
+                   help="schedule：每日同步时间 HH:MM（默认 05:00）")
+    s.add_argument("--python", default=None,
+                   help="schedule：定时任务使用的 Python（默认当前解释器）")
 
     s = add("serve", cmd_serve,
             "以 JSON-RPC 2.0 stdio sidecar 方式运行（stdout 只输出 JSON）")
