@@ -406,6 +406,27 @@ class RpcServer:
             pass
         return fallback or user
 
+    def _name_resolver(self, db):
+        """返回 username -> 备注/昵称 的解析函数（复用 nickname_map 缓存）。"""
+        nicks = self._nick_map(db)
+        own = getattr(db, "wxid", "") or ""
+        own_name = nicks.get(own, "")
+        if own and not own_name:
+            try:
+                own_name = db.get_nickname(own) or ""
+            except Exception:
+                own_name = ""
+
+        def resolve(username: str) -> str:
+            u = username or ""
+            if not u:
+                return ""
+            if own and u == own and own_name:
+                return own_name
+            return nicks.get(u) or u
+
+        return resolve
+
     def _resolve_chat(self, db, who: str) -> str:
         who = (who or "").strip()
         if not who:
@@ -712,12 +733,14 @@ class RpcServer:
             page = matched[:limit]
             next_offset = consumed_after_limit if has_more else None
 
+        resolve_name = self._name_resolver(db)
         items = []
         for row in page:
             m = dict(row)
             m["content"] = m.get("content") if isinstance(m.get("content"), str) \
                 else (str(m.get("content")) if m.get("content") is not None else "")
             m["chat"] = user
+            m["sender_name"] = resolve_name(m.get("sender_username") or "")
             items.append(m)
         next_cursor = None
         if has_more and items:
@@ -1207,9 +1230,14 @@ class RpcServer:
             raise RpcError(-32000, "无法创建监听器: %s: %s"
                            % (type(e).__name__, e))
 
+        resolve_name = self._name_resolver(db)
+
         def on_msg(msg, _listener):
             try:
                 data = self._normalize_event_message(msg, user or "")
+                if not data.get("sender_name"):
+                    data["sender_name"] = resolve_name(
+                        data.get("sender_username") or "")
                 self._notify("message.new", data)
             except Exception as e:
                 _log_err("listener notify error: %s: %s" % (type(e).__name__, e))

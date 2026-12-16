@@ -68,7 +68,7 @@ UI 与 Python 之间使用 stdio 上的按行 JSON-RPC 2.0（stdout 只有 JSON�
 printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | .venv/bin/python -m wechatauto serve
 ```
 
-支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`（支持 `cursor=[sort_seq, shard, local_id]` 深翻不退化）、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.*`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`；事件通知包括 `message.new`、`keys.progress`、`export.progress`、`listener.status`。
+支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`（支持 `cursor=[sort_seq, shard, local_id]` 深翻不退化；每条消息带 `sender_name`，为通讯录备注/昵称，找不到回退 wxid）、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.*`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`；事件通知包括 `message.new`、`keys.progress`、`export.progress`、`listener.status`。
 
 ### 性能相关实现
 
