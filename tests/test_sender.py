@@ -3,6 +3,7 @@
 
 import os
 import sys
+import tempfile
 import unittest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -102,6 +103,37 @@ class TestSearchMatchingAndChunks(unittest.TestCase):
         self.assertEqual("".join(chunks), text)
         for chunk in chunks:
             self.assertLessEqual(len(chunk.encode("utf-16-le")) // 2, 20)
+
+
+class TestAttachmentAndVoiceValidation(unittest.TestCase):
+    def test_attachment_file_and_image_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = os.path.join(tmp, "note.txt")
+            png = os.path.join(tmp, "pic.PNG")
+            with open(txt, "wb") as f:
+                f.write(b"hello")
+            with open(png, "wb") as f:
+                f.write(b"png")
+            full, name, size = sender.validate_attachment(txt)
+            self.assertEqual((full, name, size), (txt, "note.txt", 5))
+            full, name, size = sender.validate_attachment(png, image_only=True)
+            self.assertEqual((full, name, size), (png, "pic.PNG", 3))
+            with self.assertRaises(WechatautoError):
+                sender.validate_attachment(txt, image_only=True)
+            with self.assertRaises(WechatautoError):
+                sender.validate_attachment(os.path.join(tmp, "missing.txt"))
+            with self.assertRaises(WechatautoError):
+                sender.validate_attachment(tmp)
+            with self.assertRaises(WechatautoError):
+                sender.validate_attachment("  ")
+
+    def test_voice_duration_bounds(self):
+        self.assertEqual(sender.validate_voice_seconds(1), 1.0)
+        self.assertEqual(sender.validate_voice_seconds(60), 60.0)
+        for bad in (0.5, 60.1, True, "3", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(WechatautoError):
+                    sender.validate_voice_seconds(bad)
 
 
 if __name__ == "__main__":

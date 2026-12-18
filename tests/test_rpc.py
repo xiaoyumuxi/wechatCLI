@@ -436,6 +436,55 @@ class TestMessageSend(RpcTestBase):
         self.assertTrue(by_id[3]["result"]["dry_run"])
         self.assertEqual(calls, [("A", "hello", True)])
 
+    def test_file_image_voice_dispatch(self):
+        calls = []
+
+        class FakeSender:
+            def __init__(self, db, timeout=5.0):
+                self.timeout = timeout
+
+            def send_file(self, chat, path, dry_run=False):
+                calls.append(("file", chat, path, dry_run))
+                return {"sent": not dry_run, "dry_run": dry_run, "kind": "file"}
+
+            def send_image(self, chat, path, dry_run=False):
+                calls.append(("image", chat, path, dry_run))
+                return {"sent": not dry_run, "dry_run": dry_run, "kind": "image"}
+
+            def send_voice(self, chat, duration=3.0, dry_run=False):
+                calls.append(("voice", chat, duration, dry_run))
+                return {"sent": not dry_run, "dry_run": dry_run, "kind": "voice"}
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "message.send_file",
+             "params": {"chat": "A"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "message.send_file",
+             "params": {"chat": "A", "path": "/tmp/a.txt"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "message.send_image",
+             "params": {"chat": "A", "path": "/tmp/a.png", "dry_run": True}},
+            {"jsonrpc": "2.0", "id": 4, "method": "message.send_voice",
+             "params": {"chat": "A", "duration": 2.5, "dry_run": True}},
+            {"jsonrpc": "2.0", "id": 5, "method": "message.send_voice",
+             "params": {"chat": "A", "duration": "abc"}},
+            {"jsonrpc": "2.0", "id": 6, "method": "message.send_voice",
+             "params": {"chat": "A", "duration": 61}},
+        ]
+        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+            out = self.run_rpc(reqs, workers=1)
+        by_id = {o["id"]: o for o in out if "id" in o}
+        self.assertEqual(by_id[1]["error"]["code"], -32602)
+        self.assertTrue(by_id[2]["result"]["sent"])
+        self.assertTrue(by_id[3]["result"]["dry_run"])
+        self.assertTrue(by_id[4]["result"]["dry_run"])
+        self.assertEqual(by_id[5]["error"]["code"], -32602)
+        self.assertTrue(by_id[6]["result"]["sent"])
+        self.assertEqual(calls, [
+            ("file", "A", "/tmp/a.txt", False),
+            ("image", "A", "/tmp/a.png", True),
+            ("voice", "A", 2.5, True),
+            ("voice", "A", 60.0, False),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

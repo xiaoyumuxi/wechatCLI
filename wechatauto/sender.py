@@ -5,7 +5,9 @@
 
 1. 激活微信，在左侧搜索框输入会话显示名，要求搜索结果唯一；
 2. 打开会话并确认当前会话名一致、输入框为空；
-3. 将文本写入聊天输入框，点击「发送」。
+3. 文本：写入聊天输入框并点击「发送」；
+4. 附件/图片：通过「发送文件」选择框选中本地文件，确认附件进入输入框后发送；
+5. 语音：点击「发语音」按钮用当前麦克风录制指定秒数，再点击「发送语音」。
 
 不注入微信进程、不修改 /Applications/WeChat.app、不写微信数据库。
 需要给运行 Python 的终端授予「辅助功能」权限。接收仍由只读数据库读取和
@@ -26,8 +28,14 @@ from typing import Dict, List, Optional, Tuple
 from .exceptions import WechatautoError
 
 _MAX_TEXT_LEN = 4096
+_MAX_VOICE_SECONDS = 60.0
 _UTF8 = 0x08000100  # kCFStringEncodingUTF8
 _SEND_LOCK = threading.Lock()
+_IMAGE_EXTS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif", ".tif", ".tiff",
+}
+_CMD_MASK = 1 << 20      # kCGEventFlagMaskCommand
+_SHIFT_MASK = 1 << 17    # kCGEventFlagMaskShift
 
 _CF = None
 _AS = None
@@ -109,12 +117,20 @@ def _ensure_libs() -> None:
     _CG.CGEventSourceSetLocalEventsSuppressionInterval.restype = None
     _CG.CGEventCreateMouseEvent.argtypes = [p, u32, _CGPoint, u32]
     _CG.CGEventCreateMouseEvent.restype = p
+    _CG.CGWarpMouseCursorPosition.argtypes = [_CGPoint]
+    _CG.CGWarpMouseCursorPosition.restype = i32
+    _CG.CGEventSetIntegerValueField.argtypes = [p, u32, ctypes.c_int64]
+    _CG.CGEventSetIntegerValueField.restype = None
+    _CG.CGEventSetDoubleValueField.argtypes = [p, u32, dbl]
+    _CG.CGEventSetDoubleValueField.restype = None
     _CG.CGEventCreateKeyboardEvent.argtypes = [p, ctypes.c_uint16, ctypes.c_bool]
     _CG.CGEventCreateKeyboardEvent.restype = p
     _CG.CGEventKeyboardSetUnicodeString.argtypes = [p, u64, ctypes.POINTER(ctypes.c_uint16)]
     _CG.CGEventKeyboardSetUnicodeString.restype = None
     _CG.CGEventSetType.argtypes = [p, u32]
     _CG.CGEventSetType.restype = None
+    _CG.CGEventSetFlags.argtypes = [p, ctypes.c_uint64]
+    _CG.CGEventSetFlags.restype = None
     _CG.CGEventPost.argtypes = [u32, p]
     _CG.CGEventPost.restype = None
     _CG.CGEventPostToPid.argtypes = [i32, p]
@@ -382,10 +398,14 @@ def _click_point(x: float, y: float, pid: Optional[int] = None) -> None:
         up = _CG.CGEventCreateMouseEvent(source, 2, point, 0)    # kCGEventLeftMouseUp
         if not move or not down or not up:
             raise WechatautoError("创建鼠标事件失败")
+        for event, pressure in ((down, 1.0), (up, 0.0)):
+            _CG.CGEventSetIntegerValueField(event, 1, 1)  # kCGMouseEventClickState
+            _CG.CGEventSetDoubleValueField(event, 2, pressure)  # kCGMouseEventPressure
+        _CG.CGWarpMouseCursorPosition(point)
         _CG.CGEventPost(0, move)  # kCGHIDEventTap
-        time.sleep(0.05)
-        _CG.CGEventPost(0, down)
         time.sleep(0.08)
+        _CG.CGEventPost(0, down)
+        time.sleep(0.1)
         _CG.CGEventPost(0, up)
     finally:
         _release(move)
@@ -447,6 +467,126 @@ def _press_key(pid: int, keycode: int) -> None:
     finally:
         _release(down)
         _release(up)
+
+
+def _press_key_hid(pid: int, keycode: int, flags: int = 0) -> None:
+    """向当前前台微信窗口发送真实键盘事件（快捷键/对话框用）。"""
+    if _frontmost_pid() != pid:
+        raise WechatautoError("微信不在前台，已取消操作")
+    for down in (True, False):
+        event = _CG.CGEventCreateKeyboardEvent(None, keycode, down)
+        if not event:
+            raise WechatautoError("创建键盘事件失败")
+        try:
+            _CG.CGEventSetFlags(event, flags)
+            _CG.CGEventPost(0, event)  # kCGHIDEventTap
+        finally:
+            _release(event)
+        time.sleep(0.04)
+
+
+def _chat_row_titles(app) -> List[str]:
+    win = _main_window(app)
+    if not win:
+        return []
+    els = _all_elements(win)
+    try:
+        for el in els:
+            if _get_str(el, "AXIdentifier") != "chat_message_list":
+                continue
+            rows = _get_array(el, "AXChildren")
+            try:
+                out = []
+                for row in rows:
+                    title = _get_str(row, "AXTitle")
+                    if title:
+                        out.append(title)
+                return out
+            finally:
+                _release_all(rows)
+        return []
+    finally:
+        _release_all(els)
+        _release(win)
+
+
+def _find_identifier(app, ident: str):
+    """在所有 AX 窗口中查找指定 identifier，返回 retain 后的元素。"""
+    windows = _get_array(app, "AXWindows")
+    try:
+        for win in windows:
+            els = _all_elements(win)
+            try:
+                for el in els:
+                    if _get_str(el, "AXIdentifier") == ident:
+                        _CF.CFRetain(el)
+                        return el
+            finally:
+                _release_all(els)
+        return None
+    finally:
+        _release_all(windows)
+
+
+def _wait_identifier(app, ident: str, timeout: float):
+    deadline = time.monotonic() + max(0.5, timeout)
+    while time.monotonic() < deadline:
+        ref = _find_identifier(app, ident)
+        if ref:
+            return ref
+        time.sleep(0.1)
+    return None
+
+
+def _find_button(root, names=(), prefixes=()):
+    """在当前 AX 子树中查找可用按钮，返回 retain 后的元素。"""
+    els = _all_elements(root)
+    try:
+        for el in els:
+            if _get_str(el, "AXRole") != "AXButton":
+                continue
+            if _get_bool(el, "AXEnabled") is False:
+                continue
+            labels = [v for v in (_get_str(el, "AXTitle"), _get_str(el, "AXDescription")) if v]
+            matched = False
+            for label in labels:
+                if label in names:
+                    matched = True
+                    break
+                for prefix in prefixes:
+                    if label == prefix or label.startswith(prefix + " ") or label.startswith(prefix + "("):
+                        matched = True
+                        break
+                if matched:
+                    break
+            if matched:
+                _CF.CFRetain(el)
+                return el
+        return None
+    finally:
+        _release_all(els)
+
+
+def _wait_sheet_button(app, sheet_ident: str, names, timeout: float):
+    deadline = time.monotonic() + max(0.5, timeout)
+    while time.monotonic() < deadline:
+        sheet = _find_identifier(app, sheet_ident)
+        if sheet:
+            try:
+                button = _find_button(sheet, names=names)
+                if button:
+                    return button
+            finally:
+                _release(sheet)
+        time.sleep(0.1)
+    return None
+
+
+def _click_element(element, pid: int) -> None:
+    center = _element_center(element)
+    if not center:
+        raise WechatautoError("无法定位界面控件")
+    _click_point(center[0], center[1], pid)
 
 
 def _frontmost_pid() -> Optional[int]:
@@ -723,8 +863,269 @@ def validate_text(text: str) -> str:
     return text
 
 
+def validate_attachment(path: str, image_only: bool = False) -> Tuple[str, str, int]:
+    """校验本地附件路径，返回 (绝对路径, 文件名, 字节数)。"""
+    if not isinstance(path, str) or not path.strip():
+        raise WechatautoError("缺少附件路径")
+    full = os.path.abspath(os.path.expanduser(path.strip()))
+    if not os.path.isfile(full):
+        raise WechatautoError("附件不存在或不是文件：%s" % path)
+    if not os.access(full, os.R_OK):
+        raise WechatautoError("没有读取附件的权限：%s" % path)
+    name = os.path.basename(full)
+    if not name:
+        raise WechatautoError("附件文件名无效")
+    if image_only and os.path.splitext(name)[1].lower() not in _IMAGE_EXTS:
+        raise WechatautoError("不是支持的图片格式：%s" % name)
+    try:
+        size = os.path.getsize(full)
+    except OSError as exc:
+        raise WechatautoError("读取附件大小失败：%s" % exc)
+    return full, name, int(size)
+
+
+def validate_voice_seconds(seconds) -> float:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise WechatautoError("语音时长必须是数字")
+    value = float(seconds)
+    if not (1.0 <= value <= _MAX_VOICE_SECONDS):
+        raise WechatautoError("语音时长需在 1–60 秒之间")
+    return value
+
+
+def _has_identifier(app, ident: str) -> bool:
+    ref = _find_identifier(app, ident)
+    if ref:
+        _release(ref)
+        return True
+    return False
+
+
+def _dismiss_open_panel(app, pid: int) -> bool:
+    """关闭本工具打开的文件选择框/前往文件夹窗口。"""
+    for _ in range(6):
+        goto = _find_identifier(app, "GoToWindow")
+        if goto:
+            _release(goto)
+            try:
+                _press_key_hid(pid, 53)  # Escape
+            except Exception:
+                pass
+            time.sleep(0.15)
+            continue
+        panel = _find_identifier(app, "open-panel")
+        if not panel:
+            return True
+        button = _find_button(panel, names=("取消", "Cancel"))
+        if button:
+            try:
+                _click_element(button, pid)
+            except Exception:
+                pass
+            _release(button)
+        _release(panel)
+        if not _has_identifier(app, "open-panel"):
+            return True
+        time.sleep(0.2)
+    return not _has_identifier(app, "open-panel")
+
+
+def _click_main_send(app, pid: int) -> None:
+    win = _main_window(app)
+    if not win:
+        raise WechatautoError("没有找到微信主窗口")
+    try:
+        button = _find_button(win, names=("发送", "Send"))
+        if not button:
+            raise WechatautoError("没有找到可用的「发送」按钮")
+        try:
+            _click_element(button, pid)
+        finally:
+            _release(button)
+    finally:
+        _release(win)
+
+
+def _find_preview_send(app, file_name: str):
+    """查找带文件名的发送确认窗口/表单上的发送按钮。"""
+    windows = _get_array(app, "AXWindows")
+    try:
+        for win in windows:
+            els = _all_elements(win)
+            try:
+                if any(_get_str(e, "AXIdentifier") == "chat_input_field" for e in els):
+                    continue
+                has_name = False
+                for el in els:
+                    if file_name in (
+                        _get_str(el, "AXValue"),
+                        _get_str(el, "AXTitle"),
+                        _get_str(el, "AXDescription"),
+                    ):
+                        has_name = True
+                        break
+                if not has_name:
+                    continue
+                button = _find_button(win, names=("发送", "Send"))
+                if button:
+                    return button
+            finally:
+                _release_all(els)
+        return None
+    finally:
+        _release_all(windows)
+
+
+def _select_file_with_picker(app, pid: int, path: str, file_name: str,
+                             timeout: float) -> None:
+    if _has_identifier(app, "open-panel") or _has_identifier(app, "GoToWindow"):
+        raise WechatautoError("微信已有打开的文件选择框，请先关闭后再发送")
+    win = _main_window(app)
+    if not win:
+        raise WechatautoError("没有找到微信主窗口")
+    try:
+        button = _find_button(win, names=("发送文件", "Send File"))
+        if not button:
+            raise WechatautoError("没有找到「发送文件」按钮")
+        try:
+            _click_element(button, pid)
+        finally:
+            _release(button)
+    finally:
+        _release(win)
+
+    panel = _wait_identifier(app, "open-panel", timeout)
+    if not panel:
+        raise WechatautoError("微信没有打开文件选择框")
+    _release(panel)
+
+    _press_key_hid(pid, 5, _CMD_MASK | _SHIFT_MASK)  # Cmd+Shift+G
+    field = None
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        field = _find_identifier(app, "PathTextField")
+        if field:
+            break
+        time.sleep(0.1)
+    if not field:
+        raise WechatautoError("没有找到文件选择框的路径输入栏")
+    try:
+        if not _set_str(field, "AXValue", path):
+            raise WechatautoError("无法写入文件路径")
+    finally:
+        _release(field)
+
+    resolved = False
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        goto = _find_identifier(app, "GoToWindow")
+        if goto:
+            els = _all_elements(goto)
+            try:
+                if any(_get_str(el, "AXValue") == path for el in els):
+                    resolved = True
+                    break
+            finally:
+                _release_all(els)
+                _release(goto)
+        time.sleep(0.1)
+    if not resolved:
+        raise WechatautoError("文件路径未在微信选择框中解析：%s" % path)
+
+    _press_key_hid(pid, 36)  # Return
+    deadline = time.monotonic() + max(1.0, timeout)
+    while _has_identifier(app, "GoToWindow"):
+        if time.monotonic() >= deadline:
+            raise WechatautoError("文件路径跳转超时")
+        time.sleep(0.1)
+
+    open_button = _wait_sheet_button(
+        app, "open-panel", ("打开", "Open", "Choose", "选择"), max(1.0, timeout))
+    if not open_button:
+        raise WechatautoError("没有找到文件选择框的「打开」按钮")
+    try:
+        _click_element(open_button, pid)
+    finally:
+        _release(open_button)
+
+    deadline = time.monotonic() + max(1.0, timeout)
+    while _has_identifier(app, "open-panel"):
+        if time.monotonic() >= deadline:
+            raise WechatautoError("微信文件选择框未关闭")
+        time.sleep(0.1)
+
+
+def _submit_selected_file(app, pid: int, display: str, file_name: str,
+                          timeout: float) -> str:
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        preview = _find_preview_send(app, file_name)
+        if preview:
+            try:
+                _click_element(preview, pid)
+            finally:
+                _release(preview)
+            end = time.monotonic() + max(1.0, timeout)
+            while time.monotonic() < end:
+                again = _find_preview_send(app, file_name)
+                if not again:
+                    return "preview"
+                _release(again)
+                time.sleep(0.1)
+            raise WechatautoError("点击文件发送后确认窗口未关闭，发送结果未知，请检查微信")
+        state = _main_state(app)
+        if state["chat"] == display and state["draft"] == "\ufffc":
+            _click_main_send(app, pid)
+            end = time.monotonic() + max(1.0, timeout)
+            while time.monotonic() < end:
+                if _main_state(app)["draft"] == "":
+                    return "composer"
+                time.sleep(0.1)
+            raise WechatautoError("已点击发送文件但输入框未清空，发送结果未知，请检查微信")
+        time.sleep(0.1)
+    raise WechatautoError("选择文件后未检测到待发送附件（可能已自动发送或选择失败），请检查微信")
+
+
+def _find_voice_start(app):
+    win = _main_window(app)
+    if not win:
+        return None
+    try:
+        return _find_button(
+            win, prefixes=("发语音", "Hold to", "Voice Message", "Send Voice"))
+    finally:
+        _release(win)
+
+
+def _find_voice_preview_send(app):
+    win = _main_window(app)
+    if not win:
+        return None
+    try:
+        return _find_button(win, names=("发送语音", "Send Voice"))
+    finally:
+        _release(win)
+
+
+def _cancel_voice_preview(app, pid: int) -> None:
+    win = _main_window(app)
+    if not win:
+        return
+    try:
+        button = _find_button(win, names=("取消", "Cancel"))
+        if button:
+            try:
+                _click_element(button, pid)
+            finally:
+                _release(button)
+            return
+    finally:
+        _release(win)
+    _press_key(pid, 53)
+
+
 class WeChatSender:
-    """通过微信 macOS 界面发送文本消息（可选能力）。
+    """通过微信 macOS 界面发送文本/附件/图片/语音（可选能力）。
 
     Args:
         db: :class:`wechatauto.db.WeChatDB`，用于把 username 解析成界面显示名。
@@ -754,6 +1155,209 @@ class WeChatSender:
             return self._send_locked(username, display, text, bool(dry_run))
         finally:
             _SEND_LOCK.release()
+
+    def send_file(self, chat: str, path: str, dry_run: bool = False) -> Dict[str, object]:
+        """通过微信文件选择框发送本地附件；``dry_run=True`` 只校验目标与文件。"""
+        return self._send_file(chat, path, dry_run=dry_run, image_only=False)
+
+    def send_image(self, chat: str, path: str, dry_run: bool = False) -> Dict[str, object]:
+        """发送本地图片文件（校验常见图片扩展名）；``dry_run=True`` 只校验。"""
+        return self._send_file(chat, path, dry_run=dry_run, image_only=True)
+
+    def _send_file(self, chat: str, path: str, dry_run: bool,
+                   image_only: bool) -> Dict[str, object]:
+        db = self._db()
+        username, display = resolve_target(db, chat)
+        full, name, size = validate_attachment(path, image_only=image_only)
+        if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
+            raise WechatautoError("另一个界面发送操作正在进行")
+        try:
+            return self._send_file_locked(
+                username, display, full, name, size, image_only, bool(dry_run))
+        finally:
+            _SEND_LOCK.release()
+
+    def _send_file_locked(self, username: str, display: str, full: str,
+                          name: str, size: int, image_only: bool,
+                          dry_run: bool) -> Dict[str, object]:
+        _ensure_libs()
+        if not _has_accessibility():
+            raise WechatautoError(
+                "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
+        pid, app_path = _find_wechat_process(self.app_path)
+        _activate(pid, app_path, self.timeout)
+        with _AxApp(pid) as holder:
+            app = holder.ref
+            if not _wait_main_window(app, self.timeout):
+                raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
+            before = _main_state(app)
+            previous_chat = str(before.get("chat") or "")
+            picker_started = False
+            base = {
+                "kind": "image" if image_only else "file",
+                "username": username, "display_name": display,
+                "path": full, "file_name": name, "size": size,
+            }
+            try:
+                _open_chat(app, pid, display, self.timeout)
+                state = _main_state(app)
+                if state["chat"] != display:
+                    raise WechatautoError("当前会话不是「%s」" % display)
+                if not state["has_input"]:
+                    raise WechatautoError("没有找到聊天输入框")
+                if state["draft"]:
+                    raise WechatautoError("目标会话输入框已有草稿，请先清空或保存")
+                if dry_run:
+                    return {
+                        **base, "sent": False, "dry_run": True,
+                        "previous_chat": previous_chat,
+                        "restored_previous": self._restore(
+                            app, pid, previous_chat, display),
+                    }
+                if _has_identifier(app, "open-panel") or _has_identifier(app, "GoToWindow"):
+                    raise WechatautoError("微信已有打开的文件选择框，请先关闭后再发送")
+                picker_started = True
+                _select_file_with_picker(app, pid, full, name, self.timeout)
+                mode = _submit_selected_file(app, pid, display, name, self.timeout)
+                restored = self._restore(app, pid, previous_chat, display)
+                return {
+                    **base, "sent": True, "dry_run": False,
+                    "submission": mode, "previous_chat": previous_chat,
+                    "restored_previous": restored,
+                }
+            except Exception:
+                try:
+                    if picker_started:
+                        _dismiss_open_panel(app, pid)
+                        if _main_state(app)["draft"] == "\ufffc":
+                            self._clear_draft(app)
+                    self._restore(app, pid, previous_chat, display)
+                except Exception:
+                    pass
+                raise
+
+    def send_voice(self, chat: str, duration: float = 3.0,
+                   dry_run: bool = False) -> Dict[str, object]:
+        """按住微信「发语音」按钮录制麦克风并发送语音消息。
+
+        注意：这是通过微信界面录音发送，录制内容来自当前系统麦克风，不是把
+        任意本地音频文件转换成语音消息；其他音频可作为附件用 send_file 发送。
+        """
+        db = self._db()
+        username, display = resolve_target(db, chat)
+        seconds = validate_voice_seconds(duration)
+        if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
+            raise WechatautoError("另一个界面发送操作正在进行")
+        try:
+            return self._send_voice_locked(
+                username, display, seconds, bool(dry_run))
+        finally:
+            _SEND_LOCK.release()
+
+    def _send_voice_locked(self, username: str, display: str,
+                           duration: float, dry_run: bool) -> Dict[str, object]:
+        _ensure_libs()
+        if not _has_accessibility():
+            raise WechatautoError(
+                "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
+        pid, app_path = _find_wechat_process(self.app_path)
+        _activate(pid, app_path, self.timeout)
+        with _AxApp(pid) as holder:
+            app = holder.ref
+            if not _wait_main_window(app, self.timeout):
+                raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
+            before = _main_state(app)
+            previous_chat = str(before.get("chat") or "")
+            recording_started = False
+            base = {
+                "kind": "voice", "username": username,
+                "display_name": display, "duration": duration,
+            }
+            try:
+                _open_chat(app, pid, display, self.timeout)
+                state = _main_state(app)
+                if state["chat"] != display:
+                    raise WechatautoError("当前会话不是「%s」" % display)
+                if not state["has_input"]:
+                    raise WechatautoError("没有找到聊天输入框")
+                if state["draft"]:
+                    raise WechatautoError("目标会话输入框已有草稿，请先清空或保存")
+                button = _find_voice_start(app)
+                if not button:
+                    raise WechatautoError("没有找到「发语音」按钮")
+                try:
+                    center = _element_center(button)
+                finally:
+                    _release(button)
+                if not center:
+                    raise WechatautoError("无法定位「发语音」按钮")
+                if dry_run:
+                    return {
+                        **base, "sent": False, "dry_run": True,
+                        "previous_chat": previous_chat,
+                        "restored_previous": self._restore(
+                            app, pid, previous_chat, display),
+                    }
+                before_rows = _chat_row_titles(app)
+                recording_started = True
+                record_start = time.monotonic()
+                _click_point(center[0], center[1], pid)
+                preview = None
+                deadline = time.monotonic() + max(1.0, self.timeout)
+                while time.monotonic() < deadline:
+                    preview = _find_voice_preview_send(app)
+                    if preview:
+                        break
+                    time.sleep(0.1)
+                if not preview:
+                    raise WechatautoError(
+                        "语音录制后未出现「发送语音」按钮，请检查麦克风权限与录制时长")
+                try:
+                    # 微信点击语音按钮后即开始录音，直到点击「发送语音」才结束。
+                    remaining = duration - (time.monotonic() - record_start)
+                    if remaining > 0:
+                        time.sleep(remaining)
+                    _release(preview)
+                    preview = _find_voice_preview_send(app)
+                    if not preview:
+                        raise WechatautoError("语音录制过程中「发送语音」按钮消失")
+                    _click_element(preview, pid)
+                finally:
+                    _release(preview)
+                sent = False
+                deadline = time.monotonic() + max(1.0, self.timeout)
+                while time.monotonic() < deadline:
+                    still = _find_voice_preview_send(app)
+                    still_present = bool(still)
+                    if still:
+                        _release(still)
+                    after_rows = _chat_row_titles(app)
+                    new_voice = any(
+                        title.startswith("语音") and (
+                            index >= len(before_rows) or before_rows[index] != title)
+                        for index, title in enumerate(after_rows)
+                    ) or (len(after_rows) > len(before_rows) and after_rows[-1].startswith("语音"))
+                    if not still_present and new_voice:
+                        sent = True
+                        break
+                    time.sleep(0.1)
+                if not sent:
+                    raise WechatautoError(
+                        "已点击发送语音但未确认新语音消息，发送结果未知，请检查微信")
+                restored = self._restore(app, pid, previous_chat, display)
+                return {
+                    **base, "sent": True, "dry_run": False,
+                    "previous_chat": previous_chat,
+                    "restored_previous": restored,
+                }
+            except Exception:
+                try:
+                    if recording_started:
+                        _cancel_voice_preview(app, pid)
+                    self._restore(app, pid, previous_chat, display)
+                except Exception:
+                    pass
+                raise
 
     def _send_locked(self, username: str, display: str, text: str,
                      dry_run: bool) -> Dict[str, object]:
@@ -880,6 +1484,8 @@ class WeChatSender:
 __all__ = [
     "WeChatSender",
     "resolve_target",
+    "validate_attachment",
     "validate_text",
+    "validate_voice_seconds",
     "search_item_identifier_matches",
 ]

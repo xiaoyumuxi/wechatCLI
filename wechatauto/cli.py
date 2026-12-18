@@ -244,6 +244,71 @@ def cmd_send(args):
     return 0
 
 
+def _print_media_send_result(result, as_json):
+    if as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    kind = result.get("kind", "file")
+    names = {"file": "附件", "image": "图片", "voice": "语音"}
+    label = names.get(kind, "附件")
+    if result.get("dry_run"):
+        if kind == "voice":
+            print("校验通过：语音 %.1f 秒 -> %s（%s），未发送（dry-run）"
+                  % (result.get("duration", 0), result.get("display_name"),
+                     result.get("username")))
+        else:
+            print("校验通过：%s %s -> %s（%s），未发送（dry-run）"
+                  % (label, result.get("file_name"), result.get("display_name"),
+                     result.get("username")))
+        return
+    if kind == "voice":
+        print("已发送语音 %.1f 秒 -> %s（%s）"
+              % (result.get("duration", 0), result.get("display_name"),
+                 result.get("username")))
+    else:
+        print("已发送%s %s -> %s（%s）"
+              % (label, result.get("file_name"), result.get("display_name"),
+                 result.get("username")))
+    if result.get("previous_chat") and not result.get("restored_previous"):
+        print("（未能切回原会话：%s）" % result.get("previous_chat"))
+
+
+def cmd_send_file(args):
+    db = _db()
+    from wechatauto.sender import WeChatSender
+    try:
+        result = WeChatSender(db).send_file(
+            args.chat, args.path, dry_run=args.dry_run)
+    except Exception as exc:
+        return _die("发送失败：%s" % exc)
+    _print_media_send_result(result, args.json)
+    return 0
+
+
+def cmd_send_image(args):
+    db = _db()
+    from wechatauto.sender import WeChatSender
+    try:
+        result = WeChatSender(db).send_image(
+            args.chat, args.path, dry_run=args.dry_run)
+    except Exception as exc:
+        return _die("发送失败：%s" % exc)
+    _print_media_send_result(result, args.json)
+    return 0
+
+
+def cmd_send_voice(args):
+    db = _db()
+    from wechatauto.sender import WeChatSender
+    try:
+        result = WeChatSender(db).send_voice(
+            args.chat, duration=args.duration, dry_run=args.dry_run)
+    except Exception as exc:
+        return _die("发送失败：%s" % exc)
+    _print_media_send_result(result, args.json)
+    return 0
+
+
 def cmd_listen(args):
     db = _db()
     from wechatauto.db import Listener
@@ -461,6 +526,31 @@ def build_parser():
                    help="只打开会话并校验输入框，不点击发送")
     s.add_argument("--json", action="store_true")
 
+    s = add("send-file", cmd_send_file,
+            "通过微信文件选择框发送本地附件（需要辅助功能权限）")
+    s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
+    s.add_argument("path", help="本地文件路径")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只校验目标会话与文件，不打开选择框")
+    s.add_argument("--json", action="store_true")
+
+    s = add("send-image", cmd_send_image,
+            "通过微信文件选择框发送本地图片（jpg/png/gif 等）")
+    s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
+    s.add_argument("path", help="本地图片路径")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只校验目标会话与图片文件，不打开选择框")
+    s.add_argument("--json", action="store_true")
+
+    s = add("send-voice", cmd_send_voice,
+            "点击微信发语音按钮，用当前麦克风录制并发送语音消息")
+    s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
+    s.add_argument("--duration", type=float, default=3.0,
+                   help="录音秒数（1–60，默认 3）")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只校验目标会话与发语音按钮，不开始录音")
+    s.add_argument("--json", action="store_true")
+
     s = add("images", cmd_images, "下载某个会话的本机图片（解密本地缓存）")
     s.add_argument("chat")
     s.add_argument("--limit", type=int, default=50)
@@ -526,6 +616,9 @@ ALIASES = {
     "听": "listen", "监听": "listen",
     "朋友圈": "moments",
     "发送": "send", "发": "send",
+    "发送文件": "send-file", "发文件": "send-file",
+    "发送图片": "send-image", "发图片": "send-image",
+    "发送语音": "send-voice", "发语音": "send-voice",
 }
 
 _MENU = (

@@ -51,7 +51,8 @@ _MISS = object()
 _SLOW_METHODS = frozenset({
     "media.fetch", "media.status", "export.run", "keys.extract",
     "search.rebuild", "moments.page", "moments.interactions",
-    "message.send",
+    "message.send", "message.send_file", "message.send_image",
+    "message.send_voice",
 })
 
 
@@ -463,6 +464,9 @@ class RpcServer:
         "chats.list": "_m_chats_list",
         "messages.page": "_m_messages_page",
         "message.send": "_m_message_send",
+        "message.send_file": "_m_message_send_file",
+        "message.send_image": "_m_message_send_image",
+        "message.send_voice": "_m_message_send_voice",
         "contacts.search": "_m_contacts_search",
         "groups.list": "_m_groups_list",
         "groups.members": "_m_groups_members",
@@ -773,6 +777,48 @@ class RpcServer:
         try:
             return WeChatSender(db, timeout=timeout).send_text(
                 chat.strip(), text, dry_run=bool(params.get("dry_run")))
+        except RpcError:
+            raise
+        except Exception as exc:
+            raise RpcError(-32000, "发送失败: %s" % exc)
+
+    def _m_message_send_file(self, params: dict) -> dict:
+        return self._m_message_send_attachment(params, image=False)
+
+    def _m_message_send_image(self, params: dict) -> dict:
+        return self._m_message_send_attachment(params, image=True)
+
+    def _m_message_send_attachment(self, params: dict, image: bool) -> dict:
+        chat = params.get("chat") or params.get("username")
+        if not isinstance(chat, str) or not chat.strip():
+            raise RpcError(-32602, "缺少参数: chat")
+        path = params.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise RpcError(-32602, "缺少参数: path")
+        timeout = _float_param(params, "timeout", 5.0, 1.0, 60.0)
+        db = self._get_db()
+        from wechatauto.sender import WeChatSender
+        try:
+            sender = WeChatSender(db, timeout=timeout)
+            fn = sender.send_image if image else sender.send_file
+            return fn(chat.strip(), path, dry_run=bool(params.get("dry_run")))
+        except RpcError:
+            raise
+        except Exception as exc:
+            raise RpcError(-32000, "发送失败: %s" % exc)
+
+    def _m_message_send_voice(self, params: dict) -> dict:
+        chat = params.get("chat") or params.get("username")
+        if not isinstance(chat, str) or not chat.strip():
+            raise RpcError(-32602, "缺少参数: chat")
+        duration = _float_param(params, "duration", 3.0, 1.0, 60.0)
+        timeout = _float_param(params, "timeout", 5.0, 1.0, 60.0)
+        db = self._get_db()
+        from wechatauto.sender import WeChatSender
+        try:
+            return WeChatSender(db, timeout=timeout).send_voice(
+                chat.strip(), duration=duration,
+                dry_run=bool(params.get("dry_run")))
         except RpcError:
             raise
         except Exception as exc:
