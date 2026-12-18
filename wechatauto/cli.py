@@ -248,6 +248,19 @@ def _print_media_send_result(result, as_json):
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
+    if result.get("fallback") == "attachment":
+        if result.get("dry_run"):
+            print("校验通过（回退为文件附件）：%s -> %s（%s），未发送（dry-run）"
+                  % (result.get("file_name"), result.get("display_name"),
+                     result.get("username")))
+        else:
+            print("未找到可用回环虚拟声卡/音频路由，已回退为文件附件 %s -> %s（%s）（不是语音条）"
+                  % (result.get("file_name"), result.get("display_name"),
+                     result.get("username")))
+        print("原因：%s" % result.get("fallback_reason", ""))
+        if result.get("previous_chat") and not result.get("restored_previous"):
+            print("（未能切回原会话：%s）" % result.get("previous_chat"))
+        return
     kind = result.get("kind", "file")
     names = {"file": "附件", "image": "图片", "voice": "语音"}
     label = names.get(kind, "附件")
@@ -310,7 +323,8 @@ def cmd_send_voice(args):
         path = getattr(args, "path", None)
         if path:
             result = sender.send_voice_file(
-                args.chat, path, dry_run=args.dry_run)
+                args.chat, path, dry_run=args.dry_run,
+                fallback=not args.no_fallback)
         else:
             result = sender.send_voice(
                 args.chat, duration=args.duration, dry_run=args.dry_run)
@@ -563,6 +577,8 @@ def build_parser():
                    help="麦克风录音秒数（1–60，默认 3；提供音频文件时忽略）")
     s.add_argument("--dry-run", action="store_true",
                    help="只校验目标会话、音频与虚拟声卡，不录音/播放")
+    s.add_argument("--no-fallback", action="store_true",
+                   help="缺少虚拟声卡/ffmpeg 时直接失败，不回退为普通文件附件")
     s.add_argument("--json", action="store_true")
 
     s = add("images", cmd_images, "下载某个会话的本机图片（解密本地缓存）")
