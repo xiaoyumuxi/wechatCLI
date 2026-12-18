@@ -501,6 +501,43 @@ class TestMessageSend(RpcTestBase):
             ("voice_file", "A", "/tmp/voice2.wav", False, False),
         ])
 
+    def test_moments_post_dispatch(self):
+        calls = []
+
+        class FakeSender:
+            def __init__(self, db, timeout=5.0):
+                self.timeout = timeout
+
+            def post_moment(self, text="", images=None, dry_run=False):
+                calls.append((text, images, dry_run))
+                return {"kind": "moment", "sent": not dry_run, "dry_run": dry_run,
+                        "text": text, "images": images or [],
+                        "image_count": len(images or [])}
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "moments.post",
+             "params": {"text": "hello moment"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "moments.post",
+             "params": {"images": ["/tmp/a.png"], "dry_run": True}},
+            {"jsonrpc": "2.0", "id": 3, "method": "moments.post",
+             "params": {"text": 123}},
+            {"jsonrpc": "2.0", "id": 4, "method": "moments.post",
+             "params": {"text": "x", "images": "/tmp/a.png"}},
+            {"jsonrpc": "2.0", "id": 5, "method": "moments.post",
+             "params": {"text": "x", "images": [123]}},
+        ]
+        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+            out = self.run_rpc(reqs, workers=1)
+        by_id = {o["id"]: o for o in out if "id" in o}
+        self.assertTrue(by_id[1]["result"]["sent"])
+        self.assertTrue(by_id[2]["result"]["dry_run"])
+        for bad_id in (3, 4, 5):
+            self.assertEqual(by_id[bad_id]["error"]["code"], -32602)
+        self.assertEqual(calls, [
+            ("hello moment", [], False),
+            ("", ["/tmp/a.png"], True),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
