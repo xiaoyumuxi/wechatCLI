@@ -10,8 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 from xml.sax.saxutils import escape
 
-from wechatauto.db import WeChatDB
-from wechatauto.media import MediaDownloader
+from cairnly.db import WeChatDB
+from cairnly.media import MediaDownloader
 
 
 class FileIdentityTests(unittest.TestCase):

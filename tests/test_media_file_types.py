@@ -10,9 +10,9 @@ from xml.sax.saxutils import escape
 
 import zstandard
 
-from wechatauto.db import WeChatDB
-from wechatauto.media import MediaDownloader
-from wechatauto.recall import RecallGuard
+from cairnly.db import WeChatDB
+from cairnly.media import MediaDownloader
+from cairnly.recall import RecallGuard
 
 
 class FileDownloadTypeTests(unittest.TestCase):
@@ -198,7 +198,7 @@ class FileDownloadTypeTests(unittest.TestCase):
     def test_same_type_cross_shard_collision_keeps_database_warning_and_latest_selection(self):
         self.add_message(49, "older.txt")
         _shard, latest = self.add_message(49, "latest.txt", seq=2)
-        with patch("wechatauto.db.wxlog.warning") as warning:
+        with patch("cairnly.db.wxlog.warning") as warning:
             self.assert_download(self.downloader.download_file, latest)
         warning.assert_called_once()
         self.assertIn("shard", warning.call_args.args[0])
@@ -207,7 +207,7 @@ class FileDownloadTypeTests(unittest.TestCase):
         self.add_message(49, "older-ordinary.txt")
         self.add_message(self.FILE_TYPE, "middle-composite.txt", seq=2)
         _shard, latest = self.add_message(49, "latest-ordinary.txt", seq=3)
-        with patch("wechatauto.media.wxlog.warning") as warning:
+        with patch("cairnly.media.wxlog.warning") as warning:
             self.assert_download(self.downloader.download_file, latest)
         warning.assert_called_once()
         self.assertIn("shard", warning.call_args.args[0])
@@ -215,7 +215,7 @@ class FileDownloadTypeTests(unittest.TestCase):
     def test_mixed_file_types_warn_once_when_each_exact_type_is_unambiguous(self):
         self.add_message(49, "older-ordinary.txt")
         _shard, latest = self.add_message(self.FILE_TYPE, "latest-composite.txt", seq=2)
-        with patch("wechatauto.media.wxlog.warning") as warning:
+        with patch("cairnly.media.wxlog.warning") as warning:
             self.assert_download(self.downloader.download_file, latest)
         warning.assert_called_once()
         self.assertIn("shard", warning.call_args.args[0])

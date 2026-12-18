@@ -13,7 +13,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto import rpc  # noqa: E402
+from cairnly import rpc  # noqa: E402
 
 
 def _msg_rows():
@@ -428,7 +428,7 @@ class TestMessageSend(RpcTestBase):
              "params": {"chat": "A", "text": "hello", "dry_run": True,
                         "timeout": 3}},
         ]
-        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+        with mock.patch("cairnly.sender.WeChatSender", FakeSender):
             out = self.run_rpc(reqs, workers=1)
         by_id = {o["id"]: o for o in out if "id" in o}
         self.assertEqual(by_id[1]["error"]["code"], -32602)
@@ -480,7 +480,7 @@ class TestMessageSend(RpcTestBase):
              "params": {"chat": "A", "path": "/tmp/voice2.wav",
                         "fallback": False}},
         ]
-        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+        with mock.patch("cairnly.sender.WeChatSender", FakeSender):
             out = self.run_rpc(reqs, workers=1)
         by_id = {o["id"]: o for o in out if "id" in o}
         self.assertEqual(by_id[1]["error"]["code"], -32602)
@@ -526,7 +526,7 @@ class TestMessageSend(RpcTestBase):
             {"jsonrpc": "2.0", "id": 5, "method": "moments.post",
              "params": {"text": "x", "images": [123]}},
         ]
-        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+        with mock.patch("cairnly.sender.WeChatSender", FakeSender):
             out = self.run_rpc(reqs, workers=1)
         by_id = {o["id"]: o for o in out if "id" in o}
         self.assertTrue(by_id[1]["result"]["sent"])

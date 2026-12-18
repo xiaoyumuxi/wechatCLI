@@ -16,7 +16,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto.search_index import SearchIndex  # noqa: E402
+from cairnly.search_index import SearchIndex  # noqa: E402
 
 
 class FakeDB:
@@ -240,8 +240,8 @@ class SearchIndexTest(unittest.TestCase):
 
     def test_env_path_override(self):
         override = os.path.join(self.tmp, "env", "custom.db")
-        old = os.environ.get("WECHATAUTO_INDEX_PATH")
-        os.environ["WECHATAUTO_INDEX_PATH"] = override
+        old = os.environ.get("CAIRNLY_INDEX_PATH")
+        os.environ["CAIRNLY_INDEX_PATH"] = override
         try:
             idx = SearchIndex(db=self.db)
             self.assertEqual(idx.path, os.path.abspath(override))
@@ -249,9 +249,9 @@ class SearchIndexTest(unittest.TestCase):
             self.assertTrue(os.path.exists(override))
         finally:
             if old is None:
-                os.environ.pop("WECHATAUTO_INDEX_PATH", None)
+                os.environ.pop("CAIRNLY_INDEX_PATH", None)
             else:
-                os.environ["WECHATAUTO_INDEX_PATH"] = old
+                os.environ["CAIRNLY_INDEX_PATH"] = old
 
     def test_empty_db(self):
         idx = SearchIndex(db=FakeDB(), path=self.path)

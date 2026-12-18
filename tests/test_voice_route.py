@@ -11,8 +11,8 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto import voice_route  # noqa: E402
-from wechatauto.exceptions import WechatautoError  # noqa: E402
+from cairnly import voice_route  # noqa: E402
+from cairnly.exceptions import CairnlyError  # noqa: E402
 
 
 def _write_silence(path, seconds, channels=2, rate=48000):
@@ -60,7 +60,7 @@ class TestVoiceRoute(unittest.TestCase):
         self.assertEqual(voice_route.validate_audio_duration(60), 60.0)
         for bad in (0.99, 60.01, float("nan")):
             with self.subTest(bad=bad):
-                with self.assertRaises(WechatautoError):
+                with self.assertRaises(CairnlyError):
                     voice_route.validate_audio_duration(bad)
 
     def test_prepared_audio_decodes_checks_duration_and_cleans_up(self):
@@ -77,10 +77,10 @@ class TestVoiceRoute(unittest.TestCase):
 
             short = os.path.join(tmp, "short.wav")
             _write_silence(short, 0.5)
-            with self.assertRaises(WechatautoError):
+            with self.assertRaises(CairnlyError):
                 with voice_route.prepared_voice_audio(short):
                     pass
-            with self.assertRaises(WechatautoError):
+            with self.assertRaises(CairnlyError):
                 with voice_route.prepared_voice_audio(os.path.join(tmp, "missing.wav")):
                     pass
 

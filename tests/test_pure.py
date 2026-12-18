@@ -1,4 +1,4 @@
-"""wechatauto 纯逻辑层最小单测（不触微信、不开窗口、不动鼠标键盘）。
+"""cairnly 纯逻辑层最小单测（不触微信、不开窗口、不动鼠标键盘）。
 
 运行方式（任意装有依赖的 Python，在本目录）::
 
@@ -19,7 +19,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto.db import (  # noqa: E402
+from cairnly.db import (  # noqa: E402
     PAGE_SZ,
     RESERVE_SZ,
     WeChatDB,

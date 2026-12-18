@@ -1,4 +1,4 @@
-# wechatauto-replica（macOS / Windows）
+# Cairnly（macOS / Windows）
 
 微信 4.x 本地数据读取与发送工具（CLI + Python 库）：SQLCipher 数据库解密、会话/消息/联系人/群成员读取、文本导出、本地图片/语音/文件解密、朋友圈读取、新消息监听、ChatLab 同步，以及通过微信界面发送文本/附件/图片/语音。macOS 还支持发表朋友圈与回环虚拟麦克风语音条。
 
@@ -13,7 +13,7 @@
 - Python 3.9+
 - **macOS**：给运行 Python 的终端授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）；使用 `send*`、`post-moment` / `WeChatSender` 时还需授予 **辅助功能权限**
 - **Windows**：安装依赖后直接运行；发送依赖包内坐标/OCR/UIA 依赖（`pywin32`、`psutil`、`pyperclip`、`uiautomation`、`pypinyin`、WinRT OCR 等，已按平台标记写入 `pyproject.toml`），需要微信主窗口可见且桌面已解锁；发送需在当前交互桌面会话运行（SSH 服务会话无法读取微信窗口）
-- 音频文件发送为语音条（`send-voice <会话> <音频文件>`，macOS）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `WECHATAUTO_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）；Windows 当前默认回退为附件
+- 音频文件发送为语音条（`send-voice <会话> <音频文件>`，macOS）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `CAIRNLY_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）；Windows 当前默认回退为附件
 - macOS 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）；Windows 无需退出微信
 
 ## 安装
@@ -23,16 +23,16 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
-安装后可以直接使用 `.venv/bin/wechatauto`，或使用 `.venv/bin/python -m wechatauto`（下文统一用后者）。Windows 下命令相同，把 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。
+安装后可以直接使用 `.venv/bin/cairnly`，或使用 `.venv/bin/python -m cairnly`（下文统一用后者）。Windows 下命令相同，把 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。
 
 ## 首次使用：提取数据库密钥
 
 微信 4.x 的每个库用独立 AES-256 密钥加密（由账号主口令 + 库文件 salt 经 PBKDF2-SHA512 256000 轮派生）。
 
-- **Windows**：保持微信已登录（无需退出），`WeChatDB` 会从 `Weixin.exe` 进程内存只读扫描 `com.Tencent.WCDB.Config.Cipher` 提取各库密钥；密钥缓存用当前用户 DPAPI 加密，保存到 `%LOCALAPPDATA%\wechatauto_keys\<account>.json`。跨版本或进程异常时运行：
+- **Windows**：保持微信已登录（无需退出），`WeChatDB` 会从 `Weixin.exe` 进程内存只读扫描 `com.Tencent.WCDB.Config.Cipher` 提取各库密钥；密钥缓存用当前用户 DPAPI 加密，保存到 `%LOCALAPPDATA%\cairnly_keys\<account>.json`。跨版本或进程异常时运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m wechatauto doctor
+.\.venv\Scripts\python.exe -m cairnly doctor
 ```
 
 - **macOS**：官方微信带 Hardened Runtime，普通进程读不到内存，因此用「临时副本 + LLDB」提取：
@@ -40,9 +40,9 @@ python3 -m venv .venv
 ```bash
 # 1. 正常退出微信（Cmd+Q）
 # 2. 提取密钥（原版 /Applications/WeChat.app 不会被修改）
-.venv/bin/python -m wechatauto.macos_keys
+.venv/bin/python -m cairnly.macos_keys
 # 3. 自检
-.venv/bin/python -m wechatauto doctor
+.venv/bin/python -m cairnly doctor
 ```
 
 `macos_keys` 会：
@@ -51,25 +51,25 @@ python3 -m venv .venv
 2. 保留原 entitlements 并追加 `get-task-allow` 后重签副本；
 3. 用 LLDB 启动副本，在 `CCKeyDerivationPBKDF` 下断点，自动进入登录确认页；
 4. 用每个库的页 1 HMAC-SHA512 校验捕获的密钥；
-5. 写入 `~/Library/Application Support/wechatauto_keys/<account>.json`（`0600`）；
+5. 写入 `~/Library/Application Support/cairnly_keys/<account>.json`（`0600`）；
 6. 删除临时副本并重新打开原版微信。
 
 已在微信 Mac 4.2.1（arm64）实测：23/23 个库通过校验。
 
-也可以显式提供密钥：`WeChatDB(keys_file="/path/keys.json")`、`WeChatDB(master_key="<64位hex>")` 或环境变量 `WECHATAUTO_KEYS_FILE=/path/keys.json`（格式：`{"<db相对路径>": "<64位hex>"}`）。
+也可以显式提供密钥：`WeChatDB(keys_file="/path/keys.json")`、`WeChatDB(master_key="<64位hex>")` 或环境变量 `CAIRNLY_KEYS_FILE=/path/keys.json`（格式：`{"<db相对路径>": "<64位hex>"}`）。
 
 ## CLI 用法
 
 所有命令都在项目根目录执行。会话参数 `chat` 支持会话显示名、联系人备注/昵称、`wxid_*` 或 `xxx@chatroom` 群号。
 
 ```text
-python -m wechatauto [-h] [--version] 子命令 ...
+python -m cairnly [-h] [--version] 子命令 ...
 ```
 
 ### doctor — 体检
 
 ```bash
-.venv/bin/python -m wechatauto doctor
+.venv/bin/python -m cairnly doctor
 ```
 
 显示账号、数据库密钥可解密数量、图片密钥状态。
@@ -77,13 +77,13 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### sessions — 列出会话
 
 ```bash
-.venv/bin/python -m wechatauto sessions [--limit 20] [--json]
+.venv/bin/python -m cairnly sessions [--limit 20] [--json]
 ```
 
 ### messages — 查看某个会话最近的消息
 
 ```bash
-.venv/bin/python -m wechatauto messages <chat> [--limit 20] [--offset 0] [--type TYPE] [--json]
+.venv/bin/python -m cairnly messages <chat> [--limit 20] [--offset 0] [--type TYPE] [--json]
 ```
 
 `--type` 支持 `text/image/voice/video/file/link/system` 或对应中文名。
@@ -91,7 +91,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### export — 导出会话为文本
 
 ```bash
-.venv/bin/python -m wechatauto export <chat> [--limit 500] [--type TYPE] [--out FILE]
+.venv/bin/python -m cairnly export <chat> [--limit 500] [--type TYPE] [--out FILE]
 ```
 
 不传 `--out` 时默认写入 `<会话名>_<日期>.txt`（UTF-8）。
@@ -99,7 +99,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### send — 发送文本
 
 ```bash
-.venv/bin/python -m wechatauto send <chat> <text> [--dry-run] [--json]
+.venv/bin/python -m cairnly send <chat> <text> [--dry-run] [--json]
 ```
 
 - `--dry-run`：只校验目标、输入与附件，不发送。
@@ -109,7 +109,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### send-file — 发送本地附件
 
 ```bash
-.venv/bin/python -m wechatauto send-file <chat> <path> [--dry-run] [--json]
+.venv/bin/python -m cairnly send-file <chat> <path> [--dry-run] [--json]
 ```
 
 通过微信「发送文件」选择框发送任意本地文件；要求目标会话输入框为空，且微信没有未关闭的文件选择框。文件选择框在后台通过列视图选择文件，不移动鼠标、不切换桌面。
@@ -117,7 +117,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### send-image — 发送图片
 
 ```bash
-.venv/bin/python -m wechatauto send-image <chat> <path> [--dry-run] [--json]
+.venv/bin/python -m cairnly send-image <chat> <path> [--dry-run] [--json]
 ```
 
 校验常见图片扩展名（jpg/jpeg/png/gif/webp/bmp/heic/heif/tif/tiff），通过微信文件选择框发送，微信会作为图片消息接收。
@@ -126,19 +126,19 @@ python -m wechatauto [-h] [--version] 子命令 ...
 
 ```bash
 # 麦克风现场录制 3 秒后发送
-.venv/bin/python -m wechatauto send-voice <chat> [--duration 3] [--dry-run] [--json]
+.venv/bin/python -m cairnly send-voice <chat> [--duration 3] [--dry-run] [--json]
 
 # 把本地 1–60 秒音频文件切成语音条发送
-.venv/bin/python -m wechatauto send-voice <chat> <path> [--dry-run] [--no-fallback] [--json]
+.venv/bin/python -m cairnly send-voice <chat> <path> [--dry-run] [--no-fallback] [--json]
 ```
 
 - 省略 `path`：点击微信「发语音」按钮，用当前麦克风录制 `--duration`（1–60 秒，默认 3）后点击「发送语音」。
-- 提供 `path`：解码音频（wav/mp3/m4a/aiff 等 ffmpeg 支持的格式；`.silk` 需设置 `WECHATAUTO_SILKDEC` 或 PATH 中有 `silkdec`），校验 1–60 秒，经临时回环虚拟声卡（BlackHole 等）录成微信语音条。发送期间系统默认输入会短暂切换并恢复。
+- 提供 `path`：解码音频（wav/mp3/m4a/aiff 等 ffmpeg 支持的格式；`.silk` 需设置 `CAIRNLY_SILKDEC` 或 PATH 中有 `silkdec`），校验 1–60 秒，经临时回环虚拟声卡（BlackHole 等）录成微信语音条。发送期间系统默认输入会短暂切换并恢复。
 - 找不到回环声卡/ffmpeg 时默认回退为普通文件附件，结果标记 `fallback="attachment"`；`--no-fallback` 强制报错并给出安装提示。
 - 指定其它回环声卡：
   ```bash
-  WECHATAUTO_VOICE_DEVICE="Soundflower (2ch)" \
-    .venv/bin/python -m wechatauto send-voice 文件传输助手 /tmp/voice.wav
+  CAIRNLY_VOICE_DEVICE="Soundflower (2ch)" \
+    .venv/bin/python -m cairnly send-voice 文件传输助手 /tmp/voice.wav
   ```
 - 安装 BlackHole 2ch 参考：`brew install --cask blackhole-2ch`，之后重启 CoreAudio（`sudo killall coreaudiod`）或重新登录。
 
@@ -146,16 +146,16 @@ python -m wechatauto [-h] [--version] 子命令 ...
 
 ```bash
 # 纯文字
-.venv/bin/python -m wechatauto post-moment "今天天气不错"
+.venv/bin/python -m cairnly post-moment "今天天气不错"
 
 # 文字 + 图片（--image 可重复，最多 9 张）
-.venv/bin/python -m wechatauto post-moment "图文测试" --image /tmp/a.png --image /tmp/b.jpg
+.venv/bin/python -m cairnly post-moment "图文测试" --image /tmp/a.png --image /tmp/b.jpg
 
 # 只发图片
-.venv/bin/python -m wechatauto post-moment --image /tmp/a.png
+.venv/bin/python -m cairnly post-moment --image /tmp/a.png
 
 # 只校验参数/发表入口，不打开编辑窗口
-.venv/bin/python -m wechatauto post-moment "dry run" --image /tmp/a.png --dry-run --json
+.venv/bin/python -m cairnly post-moment "dry run" --image /tmp/a.png --dry-run --json
 ```
 
 - 通过微信「发现 → 朋友圈」的发表入口操作：纯文字使用右键「发表文字」；带图走文件选择框并可用「添加图片」继续添加。
@@ -166,16 +166,16 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### images — 下载会话的本机图片
 
 ```bash
-.venv/bin/python -m wechatauto images <chat> [--limit 50] [--out DIR] [--tier {original,full,best,mid,thumb}]
+.venv/bin/python -m cairnly images <chat> [--limit 50] [--out DIR] [--tier {original,full,best,mid,thumb}]
 ```
 
-只解密本机已缓存的图片，不驱动微信界面；默认保存到 `~/Documents/wechatauto_media`（Windows 为 `%USERPROFILE%\Documents\wechatauto_media`）。
+只解密本机已缓存的图片，不驱动微信界面；默认保存到 `~/Documents/cairnly_media`（Windows 为 `%USERPROFILE%\Documents\cairnly_media`）。
 
 ### listen — 监听新消息
 
 ```bash
-.venv/bin/python -m wechatauto listen <chat> [--interval 1.0]
-.venv/bin/python -m wechatauto listen --all [--interval 1.0]
+.venv/bin/python -m cairnly listen <chat> [--interval 1.0]
+.venv/bin/python -m cairnly listen --all [--interval 1.0]
 ```
 
 持续打印新消息，`Ctrl+C` 退出。
@@ -183,7 +183,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 ### moments — 查看朋友圈缓存
 
 ```bash
-.venv/bin/python -m wechatauto moments [--limit 10] [--me] [--json]
+.venv/bin/python -m cairnly moments [--limit 10] [--me] [--json]
 ```
 
 只读取本机已有的朋友圈缓存；`--me` 只看自己发布的。
@@ -192,28 +192,28 @@ python -m wechatauto [-h] [--version] 子命令 ...
 
 ```bash
 # 首次全量 + 之后增量（默认 action=sync）
-.venv/bin/python -m wechatauto chatlab sync [--account ACCOUNT] [--chat CHAT] [--full] [--state FILE] [--batch-size 5000] [--no-ensure] [--config FILE] [--json] [--verbose]
+.venv/bin/python -m cairnly chatlab sync [--account ACCOUNT] [--chat CHAT] [--full] [--state FILE] [--batch-size 5000] [--no-ensure] [--config FILE] [--json] [--verbose]
 
 # 查看 ChatLab API / 游标状态
-.venv/bin/python -m wechatauto chatlab status
+.venv/bin/python -m cairnly chatlab status
 
 # 安装 / 卸载每日定时同步（仅 macOS LaunchAgent）
-.venv/bin/python -m wechatauto chatlab schedule --install [--time 05:00] [--python PYTHON]
-.venv/bin/python -m wechatauto chatlab schedule --uninstall
+.venv/bin/python -m cairnly chatlab schedule --install [--time 05:00] [--python PYTHON]
+.venv/bin/python -m cairnly chatlab schedule --uninstall
 ```
 
 - `--account` 指定微信账号目录名（默认最近活跃账号）。
 - `--chat` 只同步某一会话；`--full` 忽略已有游标重新全量推送（ChatLab 按 `platformMessageId` 去重）。
-- 日常增量按 `sort_seq` 游标同步，中断可续跑；状态文件默认在 `~/Library/Application Support/wechatauto-macos/chatlab_sync.json`（Windows 为 `%LOCALAPPDATA%\wechatauto-macos\chatlab_sync.json`）；Windows 可手动运行 `chatlab sync`。
+- 日常增量按 `sort_seq` 游标同步，中断可续跑；状态文件默认在 `~/Library/Application Support/cairnly/chatlab_sync.json`（Windows 为 `%LOCALAPPDATA%\cairnly\chatlab_sync.json`）；Windows 可手动运行 `chatlab sync`。
 - 多账号按账号目录隔离密钥与状态键；支持 `merge.senders` / `merge.account_names` 合并会话映射。
-- 日志：`~/Library/Logs/wechatauto-chatlab-sync.log`；LaunchAgent：`~/Library/LaunchAgents/com.wechatauto.chatlab-sync.plist`。
+- 日志：`~/Library/Logs/cairnly-chatlab-sync.log`；LaunchAgent：`~/Library/LaunchAgents/com.cairnly.chatlab-sync.plist`。
 - ChatLab API 默认 `127.0.0.1:3110`，Token 从 `~/.chatlab/settings/api-server.json` 或 `CHATLAB_API_TOKEN` 读取；API 未启动时会尝试 `open -a ChatLab`。
 
 ### serve — JSON-RPC 2.0 stdio sidecar
 
 ```bash
 printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | \
-  .venv/bin/python -m wechatauto serve [--account ACCOUNT] [--workers 4] [--python PYTHON]
+  .venv/bin/python -m cairnly serve [--account ACCOUNT] [--workers 4] [--python PYTHON]
 ```
 
 stdout 只输出一行一个 JSON，日志走 stderr。支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.page` / `moments.interactions` / `moments.post`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`，以及发送方法：
@@ -231,12 +231,12 @@ stdout 只输出一行一个 JSON，日志走 stderr。支持 `ping`、`app.stat
 
 中文/短别名：`体检`/`诊断`、`会话`/`列表`/`ls`、`消息`/`看消息`/`msg`/`读`、`导出`/`存`、`图片`/`下载图片`/`图`/`dl`、`听`/`监听`、`朋友圈`、`发送`/`发`、`发送文件`/`发文件`、`发送图片`/`发图片`、`发送语音`/`发语音`、`发朋友圈`/`发表朋友圈`/`朋友圈发送`。
 
-不带子命令运行 `.venv/bin/python -m wechatauto` 会进入交互菜单。
+不带子命令运行 `.venv/bin/python -m cairnly` 会进入交互菜单。
 
 ## Python API
 
 ```python
-from wechatauto import WeChatDB, MomentDB, MediaDownloader, WeChatSender
+from cairnly import WeChatDB, MomentDB, MediaDownloader, WeChatSender
 
 db = WeChatDB()                       # 自动定位账号并加载密钥
 
@@ -265,7 +265,7 @@ WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈
 其他只读接口：
 
 - `WeChatDB.export_history(...)`、`list_message_chats()`、`get_groups()`、`get_group_members()`、`get_group_member_watcher()`、`list_labels()`
-- `Listener`（`from wechatauto import Listener`）：按 `sort_seq` 水位增量轮询
+- `Listener`（`from cairnly import Listener`）：按 `sort_seq` 水位增量轮询
 - `AutoFileDownloader`：监听新消息并自动复制落盘文件
 - `RecallGuard`：增量镜像库，检测撤回并保留原文
 - `MomentObserver`：朋友圈缓存快照/持久化导出
@@ -284,11 +284,11 @@ WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈
   - macOS：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<account>/db_storage`
   - Windows：`%USERPROFILE%\xwechat_files\<account>\db_storage`（也可由微信配置/注册表指向）
 - 稳定密钥：
-  - macOS：`~/Library/Application Support/wechatauto_keys/<account>.json`（`0600`，明文 JSON，请勿提交或外传）
-  - Windows：`%LOCALAPPDATA%\wechatauto_keys\<account>.json`（DPAPI 当前用户加密）
-- 解密工作缓存：`$TMPDIR/wechatauto_db/<account>/`（Windows 为 `%TEMP%\wechatauto_db\<account>\`，自动重建）
-- 图片密钥缓存：`$TMPDIR/wechatauto_db/<account>/image_keys.json`
-- 运行日志：`wechatauto_logs/`（已加入 `.gitignore`）
+  - macOS：`~/Library/Application Support/cairnly_keys/<account>.json`（`0600`，明文 JSON，请勿提交或外传）
+  - Windows：`%LOCALAPPDATA%\cairnly_keys\<account>.json`（DPAPI 当前用户加密）
+- 解密工作缓存：`$TMPDIR/cairnly_db/<account>/`（Windows 为 `%TEMP%\cairnly_db\<account>\`，自动重建）
+- 图片密钥缓存：`$TMPDIR/cairnly_db/<account>/image_keys.json`
+- 运行日志：`cairnly_logs/`（已加入 `.gitignore`）
 
 ## 限制
 
@@ -297,9 +297,9 @@ WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈
 - 读取路径只读：不改备注、不操作朋友圈点赞/评论、不下载原图。
 - macOS 发送需要「辅助功能」权限；默认通过 SkyLight 进程定向事件操作，鼠标光标不会移动，也不会主动切换桌面或抢占前台应用。其他桌面的微信窗口通过 AX 远程 token 读取；后台滚动会话列表仍找不到目标且微信不在前台时会直接报错，避免切走用户桌面。
 - 按显示名定位会话且要求结果唯一，重名会话需先改备注/昵称；目标会话输入框必须为空。
-- macOS 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `WECHATAUTO_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`；Windows 包内自带 `wechatauto/bin/silkdec.exe`，不支持超过 60 秒。
+- macOS 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `CAIRNLY_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`；Windows 包内自带 `cairnly/bin/silkdec.exe`，不支持超过 60 秒。
 - 朋友圈发表支持纯文字或文字 + 1–9 张图片（jpg/jpeg/png/gif/webp/bmp/heic/heif/tif/tiff），正文最多 8192 个 UTF-16 字符；通过「发现 → 朋友圈」界面发表，并读取本地 `sns.db` 确认新动态。已有朋友圈草稿或未关闭的选择框时会拒绝操作。
-- 语音转 WAV 需要 `silkdec`（Windows 包内已附带）：设置 `WECHATAUTO_SILKDEC=/path/to/silkdec` 或放到 `PATH`；找不到时保留 `.silk` 原文件。
+- 语音转 WAV 需要 `silkdec`（Windows 包内已附带）：设置 `CAIRNLY_SILKDEC=/path/to/silkdec` 或放到 `PATH`；找不到时保留 `.silk` 原文件。
 - 微信大版本更新可能改变数据库/界面结构；macOS 密钥提取依赖 `CCKeyDerivationPBKDF`，Windows 内存扫描锚点也可能随版本变化；若失败请先运行 `doctor` 查看状态。
 
 ## 测试
