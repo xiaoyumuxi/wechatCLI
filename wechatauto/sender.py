@@ -1269,29 +1269,46 @@ class WeChatSender:
         finally:
             _SEND_LOCK.release()
 
-    def send_voice_file(self, chat: str, path: str,
-                        dry_run: bool = False) -> Dict[str, object]:
+    def send_voice_file(self, chat: str, path: str, dry_run: bool = False,
+                        fallback: bool = True) -> Dict[str, object]:
         """把 1–60 秒本地音频文件切成微信语音条发送。
 
-        通过临时虚拟麦克风（BlackHole）回环：ffmpeg 解码音频并播放到
-        BlackHole 输出，同时把系统默认输入短暂切到 BlackHole 供微信录制，
-        结束后恢复原输入设备。支持 ffmpeg 可解码的 wav/mp3/m4a/aiff 等格式。
+        优先自动识别 BlackHole/Soundflower/Loopback/VB-Cable 等回环虚拟声卡
+        （可用 ``WECHATAUTO_VOICE_DEVICE`` 指定声卡名），通过临时切换默认输入
+        让微信录制虚拟声卡的回环输出。支持 ffmpeg 可解码的 wav/mp3/m4a/aiff 等。
+
+        Args:
+            fallback: 缺少虚拟声卡或 ffmpeg 时回退为普通文件附件（默认 True），
+                结果会带 ``fallback="attachment"`` 与原因；设 False 则直接报错。
         """
         from .voice_route import (
-            ffmpeg_output_device_index, find_blackhole_device,
-            prepared_voice_audio,
+            VoiceRouteUnavailable, ffmpeg_output_device_index,
+            find_ffmpeg, find_loopback_device, prepared_voice_audio,
         )
         db = self._db()
         username, display = resolve_target(db, chat)
+        try:
+            loopback = find_loopback_device()
+            ffmpeg = find_ffmpeg()
+            output_index = ffmpeg_output_device_index(
+                str(ffmpeg), str(loopback["name"]))
+        except VoiceRouteUnavailable as exc:
+            if not fallback:
+                raise
+            result = self.send_file(chat, path, dry_run=dry_run)
+            result.update({
+                "fallback": "attachment",
+                "fallback_reason": str(exc),
+                "requested_kind": "voice",
+            })
+            return result
         if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
             raise WechatautoError("另一个界面发送操作正在进行")
         try:
             with prepared_voice_audio(path) as audio:
-                bh = find_blackhole_device()
-                output_index = ffmpeg_output_device_index(
-                    str(audio["ffmpeg"]), str(bh["name"]))
                 return self._send_voice_file_locked(
-                    username, display, audio, bh, output_index, bool(dry_run))
+                    username, display, audio, loopback, output_index,
+                    bool(dry_run))
         finally:
             _SEND_LOCK.release()
 
