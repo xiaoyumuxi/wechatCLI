@@ -44,6 +44,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import wave
@@ -105,15 +106,22 @@ def _clean_account_id(name: str) -> str:
 def _kvcomm_codes(db) -> List[int]:
     """从 kvcomm 的 ``key_<code>_*.statistic`` 文件名读取候选 cfgDword（纯文件）。
 
-    微信会在 ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data``
-    下的 net/ilink/kvcomm 或账号目录附近写入这些统计文件；文件名里第一段数字即
-    cfgDword（4.2.1.52 实测与图片密钥派生一致）。按修改时间倒序返回去重后的整数候选，
-    供上层逐个派生并用真实图片密文验证。
+    macOS 在 ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data``，
+    Windows 在 ``%APPDATA%\\Tencent\\xwechat`` 下的 net/ilink/kvcomm 或账号目录附近
+    写入这些统计文件；文件名里第一段数字即 cfgDword（4.2.1.52 实测与图片密钥
+    派生一致）。按修改时间倒序返回去重后的整数候选，供上层逐个派生并用真实图片
+    密文验证。
     """
     dirs = []
-    bases = [os.path.join(
-        os.path.expanduser("~"), "Library", "Containers",
-        "com.tencent.xinWeChat", "Data", "Documents", "app_data")]
+    bases = []
+    if sys.platform == "win32":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            bases.append(os.path.join(appdata, "Tencent", "xwechat"))
+    else:
+        bases.append(os.path.join(
+            os.path.expanduser("~"), "Library", "Containers",
+            "com.tencent.xinWeChat", "Data", "Documents", "app_data"))
     for base in bases:
         if not os.path.isdir(base):
             continue
@@ -195,14 +203,21 @@ class ImageKeyUnavailable(RuntimeError):
 
 
 def _find_silkdec() -> Optional[str]:
-    """定位 macOS 上的 SILK 解码器 silkdec（微信语音转 PCM 用）。
+    """定位 SILK 解码器 silkdec（微信语音转 PCM 用）。
 
-    查找顺序：环境变量 WECHATAUTO_SILKDEC → PATH。找不到返回 None
+    查找顺序：环境变量 WECHATAUTO_SILKDEC → Windows 包内
+    ``wechatauto/bin/silkdec.exe`` → PATH。找不到返回 None
     （调用方退回 .silk 原文件）。
     """
     env = os.environ.get("WECHATAUTO_SILKDEC")
     if env and os.path.isfile(env):
         return env
+    if sys.platform == "win32":
+        bundled = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "bin", "silkdec.exe")
+        if os.path.isfile(bundled):
+            return bundled
+        return shutil.which("silkdec.exe") or shutil.which("silkdec")
     return shutil.which("silkdec")
 
 
@@ -291,6 +306,26 @@ class MediaDownloader:
             except Exception:
                 continue
 
+        if sys.platform != "win32":
+            return None
+        find_pids = getattr(self.db, "_find_weixin_pids", None)
+        if not callable(find_pids):
+            return None
+        pids = find_pids()
+        if not pids:
+            return None
+        from wechatauto import win32_keys
+        for pid in pids:
+            found = win32_keys.scan_cfg_dword_by_wxid(pid, wxid, validate)
+            if found:
+                return found
+        # 结构布局不成立时的兜底：缩略图统计出 XOR 密钥，全内存 uint32 筛选再验证。
+        xor_key = self._get_xor_key(self._collect_templates())
+        if xor_key is not None:
+            for pid in pids:
+                found = win32_keys.scan_cfg_dword_by_xor(pid, xor_key, validate)
+                if found:
+                    return found
         return None
 
     # ------------------------------------------------------------------
@@ -453,8 +488,35 @@ class MediaDownloader:
     def _scan_aes_key(self, monitor: bool = False,
                       monitor_timeout: float = 120.0,
                       probe: Optional[bytes] = None) -> Optional[str]:
-        """macOS 不扫描微信进程内存；图片密钥来自 kvcomm / 本地缓存 / 显式注入。"""
-        return None
+        """Windows 扫描 Weixin.exe 内存寻找图片 AES 密钥；其他平台不扫描。"""
+        if sys.platform != "win32":
+            return None
+        if probe is None:
+            probe = self._probe_ct()
+        if not probe:
+            return None
+        find_pids = getattr(self.db, "_find_weixin_pids", None)
+        if not callable(find_pids):
+            return None
+        pids = find_pids()
+        if not pids:
+            return None
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        from wechatauto import win32_keys
+        limit = self._image_key_scan_timeout
+        if limit is None:
+            limit = 8.0
+        deadline = time.monotonic() + max(0.0, float(limit))
+
+        def is_valid(key16: bytes) -> bool:
+            try:
+                dec = Cipher(algorithms.AES(key16), modes.ECB()).decryptor()
+                out = dec.update(probe) + dec.finalize()
+            except Exception:
+                return False
+            return _jpeg_like(out)
+
+        return win32_keys.scan_image_aes_key(pids, probe, is_valid, deadline)
 
     def detect_image_key(self, refresh: bool = False) -> Optional[Tuple[str, int]]:
         """返回 (AES 密钥, XOR 密钥)；失败返回 None。结果缓存，refresh=True 强制重扫。

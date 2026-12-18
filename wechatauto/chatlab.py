@@ -13,7 +13,10 @@ API Token 写到 ``~/.chatlab/settings/api-server.json``。本模块直接把微
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 import hashlib
 import heapq
 import html
@@ -32,13 +35,15 @@ import urllib.request
 import uuid
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
+from wechatauto.platform_paths import app_support_dir
+
 CHATLAB_FORMAT_VERSION = "0.0.2"
 STATE_VERSION = 2
 DEFAULT_PORT = 3110
 DEFAULT_BATCH_SIZE = 5000
 MAX_BODY_BYTES = 20 * 1024 * 1024
 CHATLAB_CONFIG = os.path.expanduser("~/.chatlab/settings/api-server.json")
-STATE_DIR = os.path.expanduser("~/Library/Application Support/wechatauto-macos")
+STATE_DIR = app_support_dir("wechatauto-macos")
 STATE_PATH = os.path.join(STATE_DIR, "chatlab_sync.json")
 LAUNCH_LABEL = "com.wechatauto.chatlab-sync"
 LAUNCH_PLIST = os.path.expanduser(
@@ -732,7 +737,14 @@ class SyncLock:
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self.fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if fcntl is not None:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+                if os.fstat(self.fd).st_size == 0:
+                    os.write(self.fd, b"\0")
+                os.lseek(self.fd, 0, os.SEEK_SET)
+                msvcrt.locking(self.fd, msvcrt.LK_NBLCK, 1)
         except OSError:
             os.close(self.fd)
             self.fd = None
@@ -742,7 +754,12 @@ class SyncLock:
     def __exit__(self, *exc):
         if self.fd is not None:
             try:
-                fcntl.flock(self.fd, fcntl.LOCK_UN)
+                if fcntl is not None:
+                    fcntl.flock(self.fd, fcntl.LOCK_UN)
+                else:
+                    import msvcrt
+                    os.lseek(self.fd, 0, os.SEEK_SET)
+                    msvcrt.locking(self.fd, msvcrt.LK_UNLCK, 1)
             finally:
                 os.close(self.fd)
                 self.fd = None

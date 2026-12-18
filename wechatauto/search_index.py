@@ -41,10 +41,8 @@ def default_index_path() -> str:
     env = os.environ.get("WECHATAUTO_INDEX_PATH")
     if env:
         return os.path.abspath(os.path.expanduser(env))
-    return os.path.join(
-        os.path.expanduser("~"), "Library", "Application Support",
-        _APP_DIR, _INDEX_FILE,
-    )
+    from wechatauto.platform_paths import app_support_dir
+    return os.path.join(app_support_dir(_APP_DIR), _INDEX_FILE)
 
 
 def _chmod(path: str, mode: int) -> None:

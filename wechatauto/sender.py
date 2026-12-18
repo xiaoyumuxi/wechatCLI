@@ -2384,6 +2384,11 @@ class WeChatSender:
             return False
 
 
+if sys.platform == "win32":
+    # Windows 下对外保持 WeChatSender 接口一致，具体驱动见 sender_windows。
+    from wechatauto.sender_windows import WeChatSender  # noqa: F401
+
+
 __all__ = [
     "WeChatSender",
     "resolve_target",

@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""wechatauto 数据库读取模块（macOS / 微信 4.x）
+"""wechatauto 数据库读取模块（微信 4.x，macOS / Windows）。
 
 通过读取微信本地 SQLCipher 加密数据库实现消息读取，不依赖 UI 自动化。
 
 原理：
-    1. 定位 macOS 容器内的数据目录
-       ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files``；
-    2. 加载数据库密钥（由 ``python -m wechatauto.macos_keys`` 提取并缓存，
-       或通过 ``keys_file`` / ``master_key`` / ``WECHATAUTO_KEYS_FILE`` 提供），
+    1. 定位平台微信数据目录（macOS 沙盒容器 / Windows 配置、注册表与文档目录）；
+    2. 加载数据库密钥：macOS 由 ``python -m wechatauto.macos_keys`` 提取，
+       Windows 自动从 Weixin.exe 进程内存只读扫描 Config.Cipher，并支持
+       ``keys_file`` / ``master_key`` / ``WECHATAUTO_KEYS_FILE`` 提供；
        每个库使用独立的 32 字节密钥（SQLCipher 4 格式，PBKDF2-SHA512 256000 迭代）；
     3. 按页解密数据库到临时目录（带缓存），再用标准 sqlite3 查询。
 
 限制：
-    - 需要终端具备「完全磁盘访问权限」；
+    - macOS 需要终端具备「完全磁盘访问权限」；Windows 需要与微信同一用户会话；
     - 合并 -wal 时若微信正在 checkpoint，可能触发一次全量重建重试；
     - 仅支持读取，不支持发送。
 """
@@ -123,19 +123,35 @@ def _verify_enc_key(enc_key: bytes, page1: bytes, salt: Optional[bytes] = None) 
 # ---------------------------------------------------------------------------
 # 密钥缓存格式
 # ---------------------------------------------------------------------------
-# macOS 上 keys.json 明文落盘（目录 0700、文件 0600）。保留旧 Windows DPAPI
-# 前缀的拒绝逻辑，避免误把旧密文当明文 JSON 解析。
+# macOS 上 keys.json 明文落盘（目录 0700、文件 0600）；Windows 用 DPAPI
+# 绑定当前用户（无前缀的旧明文缓存仍可读取）。
 
 _KEY_CACHE_PREFIX = b"dpapi1:"
 
 
+def _platform_key_hint() -> str:
+    if sys.platform == "win32":
+        return ("保持微信已登录，Windows 会从 Weixin.exe 进程内存只读提取密钥；"
+                "也可用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
+                "环境变量 WECHATAUTO_KEYS_FILE 提供密钥")
+    return ("运行 `python -m wechatauto.macos_keys` 提取密钥（需先正常退出微信），"
+            "或用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
+            "环境变量 WECHATAUTO_KEYS_FILE 提供密钥，并确认终端有"
+            "「完全磁盘访问权限」")
+
+
 def _protect_key_cache(payload: bytes) -> bytes:
-    """macOS 上密钥缓存直接明文落盘（文件权限 0600）。"""
+    if sys.platform == "win32":
+        from wechatauto import win32_support
+        return win32_support.protect_key_cache(payload)
     return payload
 
 
 def _unprotect_key_cache(raw: bytes) -> bytes:
-    # 旧 Windows DPAPI 缓存（dpapi1: 前缀）不再支持；普通明文原样返回。
+    if sys.platform == "win32":
+        from wechatauto import win32_support
+        return win32_support.unprotect_key_cache(raw)
+    # 非 Windows 平台拒绝旧 Windows DPAPI 密文，避免把密文当 JSON 解析。
     if raw.startswith(_KEY_CACHE_PREFIX):
         return b""
     return raw
@@ -298,6 +314,11 @@ class WeChatDB:
     ):
         self.db_dir = db_dir or auto_detect_db_dir()
         if not self.db_dir:
+            if sys.platform == "win32":
+                raise RuntimeError(
+                    "未找到微信数据库目录，请通过 db_dir 参数手动指定"
+                    "（Windows 默认在用户目录的 xwechat_files 下，"
+                    "也可由 WeChat 配置/注册表定位）")
             raise RuntimeError(
                 "未找到微信数据库目录，请通过 db_dir 参数手动指定"
                 "（macOS 默认路径为 ~/Library/Containers/com.tencent.xinWeChat/"
@@ -313,6 +334,7 @@ class WeChatDB:
         self._db_files = self._collect_db_files()
         self.master_key: Optional[str] = None
         self.cfg_dword: Optional[int] = None
+        self.image_digest: Optional[str] = None
         self._load_or_extract_keys(master_key=master_key)
 
     # ------------------------------------------------------------------
@@ -451,9 +473,12 @@ class WeChatDB:
     def _load_or_extract_keys(self, master_key: Optional[str] = None) -> None:
         """加载密钥：显式 master_key / 本地缓存（稳定目录、环境变量、工作缓存）。
 
-        所有密钥均经 SQLCipher4 页 1 HMAC 校验。缺失时提示运行
-        ``python -m wechatauto.macos_keys`` 重新提取。
+        所有密钥均经 SQLCipher4 页 1 HMAC 校验。Windows 额外支持从
+        Weixin.exe 进程内存只读扫描；macOS 缺失时提示运行 macos_keys。
         """
+        if sys.platform == "win32":
+            self._load_or_extract_keys_windows(master_key)
+            return
         if master_key:
             self._keys.update(self.derive_keys_from_master(master_key))
             self.master_key = master_key
@@ -510,12 +535,9 @@ class WeChatDB:
                 file=sys.stderr,
             )
             print(
-                "[wechatauto] 已加载 %d/%d 个密钥 (缓存: %s)。可运行 "
-                "`python -m wechatauto.macos_keys` 提取密钥（需先正常退出微信），"
-                "或用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
-                "环境变量 WECHATAUTO_KEYS_FILE 提供密钥；"
-                "并确认终端有「完全磁盘访问权限」。"
-                % (total - len(still), total, self.keys_file),
+                "[wechatauto] 已加载 %d/%d 个密钥 (缓存: %s)。%s。"
+                % (total - len(still), total, self.keys_file,
+                   _platform_key_hint()),
                 file=sys.stderr,
             )
             try:
@@ -531,6 +553,247 @@ class WeChatDB:
                     file=sys.stderr,
                 )
         self.unkeyed = still
+
+    # ------------------------------------------------------------------
+    # Windows 密钥提取
+    # ------------------------------------------------------------------
+    def _load_or_extract_keys_windows(self, master_key: Optional[str] = None) -> None:
+        """Windows：缓存 → Config.Cipher 内存扫描 → cfg 主密钥回退 → 账号自愈。"""
+        self.cfg_dword = None
+        self.image_digest = None
+        self.master_key = None
+        cands: set = set()
+
+        if master_key:
+            self._keys.update(self.derive_keys_from_master(master_key))
+            self.master_key = master_key
+            self._save_keys()
+        else:
+            cache_paths = []
+            sf = self._stable_key_file()
+            if sf:
+                cache_paths.append(sf)
+            env_keys = os.environ.get("WECHATAUTO_KEYS_FILE")
+            if env_keys:
+                cache_paths.append(env_keys)
+            cache_paths += [self.keys_file, self.keys_file + ".bak"]
+            for cp in cache_paths:
+                if not os.path.exists(cp):
+                    continue
+                for rel, key in self._load_key_cache(cp).items():
+                    self._keys.setdefault(rel, key)
+            if self._keys:
+                valid: Dict[str, bytes] = {}
+                for rel, k in self._keys.items():
+                    try:
+                        if self._key_works(rel):
+                            valid[rel] = k
+                    except Exception:
+                        continue
+                self._keys = valid
+                for rel in list(self._keys):
+                    k = self._keys[rel]
+                    if len(k) != 48:
+                        continue
+                    try:
+                        with open(self._db_path(rel), "rb") as f:
+                            _p1 = f.read(PAGE_SZ)
+                    except Exception:
+                        continue
+                    if _verify_enc_key(k[:32], _p1):
+                        self._keys[rel] = k[:32]
+                self._save_keys()
+
+            missing = [rel for rel, _, _ in self._db_files
+                       if rel not in self._keys or not self._key_works(rel)]
+            # Config.Cipher 内存扫描（4.1+ 主路径）
+            if missing:
+                try:
+                    cands = self._all_key_candidates()
+                except Exception:
+                    cands = set()
+                if cands:
+                    self._keys.update(self._keys_from_candidates(cands))
+                    self._save_keys()
+
+            # 图片密钥派生种子（cfgDword / imageDigest）
+            if self.cfg_dword is None:
+                for pid in self._find_weixin_pids():
+                    try:
+                        from wechatauto import win32_keys
+                        seed = win32_keys.extract_image_key_seed(pid, self.wxid)
+                    except Exception:
+                        seed = None
+                    if seed:
+                        self.cfg_dword, self.image_digest = seed
+                        break
+            if self.cfg_dword is None:
+                auto = self.extract_master_key()
+                if auto:
+                    self.cfg_dword = auto[1]
+
+            missing = [rel for rel, _, _ in self._db_files
+                       if rel not in self._keys or not self._key_works(rel)]
+            # cfg 主密钥回退（老版本；4.1.13+ 可能不可信，仅作兜底）
+            if missing:
+                auto = self.extract_master_key()
+                if auto:
+                    master, cfg_dword, _wxid = auto
+                    derived = self.derive_keys_from_master(master)
+                    self.cfg_dword = cfg_dword
+                    if derived:
+                        self.master_key = master
+                        self._keys.update(derived)
+                        self._save_keys()
+                    else:
+                        print(
+                            "[wechatauto] 提示: cfg 主密钥无法复现任何库密钥"
+                            "（微信 4.1.13+ 已知问题，cfg 路径已不可信）。当前依赖 "
+                            "Config.Cipher 内存扫描。",
+                            file=sys.stderr,
+                        )
+
+        def _still_now():
+            return [rel for rel, _, _ in self._db_files if not self._key_works(rel)]
+
+        still = _still_now()
+        if still and self._try_other_accounts():
+            still = _still_now()
+        if still and cands and self._select_account_by_keys(cands):
+            still = _still_now()
+        if still:
+            total = len(self._db_files)
+            print(
+                "[wechatauto] 警告: 以下库无可用密钥，无法解密: %s"
+                % ", ".join(still),
+                file=sys.stderr,
+            )
+            print(
+                "[wechatauto] 已加载 %d/%d 个密钥 (缓存: %s)。%s。"
+                % (total - len(still), total, self.keys_file,
+                   _platform_key_hint()),
+                file=sys.stderr,
+            )
+            try:
+                accounts = sorted(os.path.basename(d)
+                                  for d in _find_account_dirs(self.db_dir))
+            except Exception:
+                accounts = []
+            if len(accounts) > 1:
+                print(
+                    "[wechatauto]  >> 检测到多个微信账号目录: %s；当前使用: %s。"
+                    "若仍报错，请用 WeChatDB(account=\"当前登录账号\") 显式指定"
+                    % (", ".join(accounts), self.account),
+                    file=sys.stderr,
+                )
+        self.unkeyed = still
+
+    def _find_weixin_pids(self) -> List[int]:
+        from wechatauto import win32_keys
+        return win32_keys.find_weixin_pids()
+
+    def _all_key_candidates(self) -> set:
+        from wechatauto import win32_keys
+        return win32_keys.all_key_candidates(self._find_weixin_pids())
+
+    def _keys_from_candidates(self, cands) -> Dict[str, bytes]:
+        """把候选材料对当前账号目录逐个页 1 HMAC 校验。"""
+        keys: Dict[str, bytes] = {}
+        for cand, salt in cands or ():
+            for rel, path, _ in self._db_files:
+                if rel in keys:
+                    continue
+                try:
+                    with open(path, "rb") as f:
+                        page1 = f.read(PAGE_SZ)
+                except OSError:
+                    continue
+                if _verify_enc_key(cand, page1):
+                    keys[rel] = cand
+                    break
+                if salt and _verify_enc_key(cand, page1, salt=salt):
+                    keys[rel] = cand + salt
+                    break
+        return keys
+
+    def _select_account_by_keys(self, cands) -> bool:
+        """按候选密钥可解开的库数选择账号目录，不依赖 mtime 启发式。"""
+        if not cands:
+            return False
+        best = None
+        try:
+            dirs = _find_account_dirs(self.db_dir)
+        except Exception:
+            return False
+        for d in dirs:
+            acct = os.path.basename(d)
+            saved = (self.account, self.account_dir, self._db_files, self.workdir,
+                     self.keys_file, self._keys)
+            try:
+                self.account, self.account_dir = acct, d
+                self.workdir = os.path.join(tempfile.gettempdir(), "wechatauto_db", acct)
+                self.keys_file = os.path.join(self.workdir, "keys.json")
+                self._db_files = self._collect_db_files()
+                if not self._db_files:
+                    continue
+                merged = {}
+                if self.master_key:
+                    try:
+                        merged.update(self.derive_keys_from_master(self.master_key))
+                    except Exception:
+                        pass
+                merged.update(self._keys_from_candidates(cands))
+                ok = len(merged)
+                if ok and (best is None or ok > best[0]):
+                    best = (ok, acct, merged, list(self._db_files))
+            except Exception:
+                continue
+            finally:
+                (self.account, self.account_dir, self._db_files, self.workdir,
+                 self.keys_file, self._keys) = saved
+        if best is None:
+            return False
+        cur = sum(1 for rel, _, _ in self._db_files if self._key_works(rel))
+        if best[0] <= cur:
+            return False
+        ok, acct, keys, files = best
+        self.account = acct
+        self.account_dir = os.path.join(self.db_dir, acct)
+        self._keys, self._db_files = keys, files
+        self.workdir = os.path.join(tempfile.gettempdir(), "wechatauto_db", acct)
+        self.keys_file = os.path.join(self.workdir, "keys.json")
+        try:
+            os.makedirs(self.workdir, exist_ok=True)
+            self._save_keys()
+        except Exception:
+            pass
+        print(
+            "[wechatauto] 已按密钥校验选定账号目录: %s（%d/%d 个库可用密钥）"
+            % (acct, ok, len(files)),
+            file=sys.stderr,
+        )
+        return True
+
+    def extract_master_key(self):
+        """Windows：从 Weixin.exe 进程 cfg 提取 (主密钥hex, cfgDword, wxId)。"""
+        if sys.platform != "win32":
+            return None
+        from wechatauto import win32_keys
+        for pid in self._find_weixin_pids():
+            got = win32_keys.extract_master_key_from_cfg(
+                pid, validate=self._master_key_works)
+            if got:
+                return got
+        return None
+
+    def extract_keys(self) -> Dict[str, bytes]:
+        """Windows：从 Weixin.exe 进程内存扫描 Config.Cipher 提取各库密钥。"""
+        if sys.platform != "win32":
+            raise RuntimeError("extract_keys 仅支持 Windows 进程内存扫描")
+        pids = self._find_weixin_pids()
+        if not pids:
+            raise RuntimeError("未检测到 Weixin.exe，请先登录微信再运行")
+        return self._keys_from_candidates(self._all_key_candidates())
 
     def derive_keys_from_master(self, master_hex: str) -> Dict[str, bytes]:
         """主密钥派生逐库密钥: PBKDF2-HMAC-SHA512(主密钥, 库头salt, KDF_ITER)。
@@ -609,13 +872,16 @@ class WeChatDB:
     def _stable_key_dirs(self) -> List[str]:
         """稳定密钥副本目录（不随 TEMP 清理而丢失）。
 
-        TEMP 被清理/重置后密钥缓存就没了，而微信更新**不会重新加密 DB**，
-        所以一份有效的缓存本可跨更新长期复用。优先用环境变量
-        ``WECHATAUTO_KEYS_DIR``，否则用
-        ``~/Library/Application Support/wechatauto_keys``。
+        优先用环境变量 ``WECHATAUTO_KEYS_DIR``；macOS 用
+        ``~/Library/Application Support/wechatauto_keys``，Windows 用
+        ``%LOCALAPPDATA%\\wechatauto_keys``。
         """
-        dirs = []
         env = os.environ.get("WECHATAUTO_KEYS_DIR")
+        if sys.platform == "win32":
+            from wechatauto import win32_support
+            dirs = win32_support.stable_key_dirs()
+            return dirs
+        dirs = []
         if env:
             dirs.append(env)
         dirs.append(os.path.join(
@@ -711,11 +977,8 @@ class WeChatDB:
         """
         if rel not in self._keys:
             raise RuntimeError(
-                "数据库无可用密钥: %s。请先正常退出微信后运行 "
-                "`python -m wechatauto.macos_keys` 提取密钥，"
-                "或用 WeChatDB(keys_file=...)、WeChatDB(master_key=...)、"
-                "环境变量 WECHATAUTO_KEYS_FILE 提供密钥。缓存: %s"
-                % (rel, self.keys_file)
+                "数据库无可用密钥: %s。%s。缓存: %s"
+                % (rel, _platform_key_hint(), self.keys_file)
             )
         src = self._db_path(rel)
         dst = os.path.join(self.workdir, rel.replace(os.sep, "__"))
@@ -2671,12 +2934,20 @@ def _locate_account_root(root: Optional[str]) -> Optional[str]:
 
 
 def auto_detect_db_dir() -> Optional[str]:
-    """自动定位 macOS 微信 4.x 数据目录。
+    """自动定位当前平台的微信 4.x 数据目录。
 
-    优先探测容器默认目录
+    Windows 依次检查微信配置、注册表、当前用户文档/主目录；
+    macOS 优先探测容器默认目录
     ``~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files``，
     再回退到 ``~/Documents`` 和用户主目录。
     """
+    if sys.platform == "win32":
+        from wechatauto import win32_support
+        for root in win32_support.data_root_candidates():
+            hit = _locate_account_root(root)
+            if hit:
+                return hit
+        return None
     for root in _macos_data_roots():
         hit = _locate_account_root(root)
         if hit:

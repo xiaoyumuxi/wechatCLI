@@ -14,11 +14,38 @@ class WxParam:
     # 下载文件/图片默认保存路径
     DEFAULT_SAVE_PATH: str = os.path.join(os.getcwd(), 'wechatauto文件下载')
 
+    # 是否启用消息哈希值用于辅助判断消息，开启后会稍微影响性能
+    MESSAGE_HASH: bool = False
+
+    # 头像到消息 X/Y 偏移量（Windows 旧 GUI 路径沿用）
+    DEFAULT_MESSAGE_XBIAS = 51
+    DEFAULT_MESSAGE_YBIAS = 30
+    FORCE_MESSAGE_XBIAS: bool = False
+
     # 监听消息时间间隔，单位秒
     LISTEN_INTERVAL: int = 1
 
+    # 发送后回读数据库确认落库的轮询间隔与等待上限，单位秒
+    DB_VERIFY_INTERVAL: float = 1.0
+    DB_VERIFY_TIMEOUT: float = 8.0
+
     # 监听执行器线程池大小
     LISTENER_EXCUTOR_WORKERS: int = 4
+
+    # 搜索聊天对象超时时间，单位秒
+    SEARCH_CHAT_TIMEOUT: int = 2
+
+    # 微信笔记加载超时时间，单位秒
+    NOTE_LOAD_TIMEOUT: int = 30
+
+    # 发送文件超时时间，单位秒
+    SEND_FILE_TIMEOUT: int = 10
+
+    # 粘贴后回读输入框内容的相似度阈值；<=0 关闭本校验
+    SEND_CONTENT_RATIO: float = 0.6
+
+    # 是否允许使用 Windows 自带 OCR；默认开
+    ENABLE_OCR: bool = True
 
 
 class WxResponse(dict):

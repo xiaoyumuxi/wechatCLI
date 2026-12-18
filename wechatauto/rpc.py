@@ -21,9 +21,10 @@ import time
 import traceback
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from wechatauto.platform_paths import app_support_dir
+
 APP_NAME = "wechatauto-macos"
-APP_SUPPORT_DIR = os.path.join(
-    os.path.expanduser("~"), "Library", "Application Support", APP_NAME)
+APP_SUPPORT_DIR = app_support_dir(APP_NAME)
 SETTINGS_PATH = os.path.join(APP_SUPPORT_DIR, "settings.json")
 MEDIA_CACHE_DIR = os.path.join(APP_SUPPORT_DIR, "media")
 
@@ -1405,6 +1406,24 @@ class RpcServer:
                 account = getattr(self._get_db(), "account", None)
             except RpcError:
                 account = None
+        if sys.platform == "win32":
+            # Windows 在创建 WeChatDB 时自动从 Weixin.exe 进程内存只读提取，
+            # 不需要退出微信；这里刷新实例后返回最新状态。
+            self._stop_listener(emit=True)
+            self._reset_db()
+            try:
+                status = self._keys_status_for(self._get_db())
+                ok = bool(status.get("ready"))
+            except RpcError as e:
+                status = {
+                    "account": account,
+                    "total": 0, "valid": 0, "ready": False,
+                    "missing": [], "image_key": False,
+                    "error": e.message,
+                }
+                ok = False
+            return {"ok": ok, "returncode": 0 if ok else 1,
+                    "status": status}
         cmd = [self.python, "-m", "wechatauto.macos_keys"]
         if account:
             cmd += ["--account", str(account)]

@@ -48,11 +48,13 @@ def _db(account=None):
     try:
         return WeChatDB(account=account)
     except Exception as e:
+        hint = ("先确认微信已登录且当前用户能读取 xwechat_files；"
+                if sys.platform == "win32" else
+                "先确认已授予终端「完全磁盘访问权限」；")
         raise SystemExit(_die(
             "打不开微信本地库：%s: %s\n"
-            "  先确认已授予终端「完全磁盘访问权限」；再跑 "
-            "`python -m wechatauto doctor` 看密钥。"
-            % (type(e).__name__, e)))
+            "  %s再跑 `python -m wechatauto doctor` 看密钥。"
+            % (type(e).__name__, e, hint)))
 
 
 def resolve_chat(db, who):
@@ -126,8 +128,12 @@ def cmd_doctor(args):
     print("账号：%s（wxid %s）" % (db.account, db.wxid or "未取到"))
     print("数据库密钥：%d/%d 个库可解密" % (ok, len(db._db_files)))
     if not ok:
-        print("  → 一个都解不开：先正常退出微信后运行 "
-              "`python -m wechatauto.macos_keys` 提取密钥，再重试。")
+        if sys.platform == "win32":
+            print("  → 一个都解不开：确认微信正在运行且已登录；"
+                  "Windows 会从 Weixin.exe 进程内存只读提取密钥。")
+        else:
+            print("  → 一个都解不开：先正常退出微信后运行 "
+                  "`python -m wechatauto.macos_keys` 提取密钥，再重试。")
     from wechatauto.media import MediaDownloader
     md = MediaDownloader(db)
     try:
@@ -534,9 +540,12 @@ def cmd_chatlab(args):
 
 # ------------------------------------------------------------------ 装配
 def build_parser():
+    win = sys.platform == "win32"
+    description = ("Windows 微信 4.x 本地库读取与界面发送工具"
+                   if win else "macOS 微信 4.x 本地库读取工具（只读）")
     p = argparse.ArgumentParser(
         prog="python -m wechatauto",
-        description="macOS 微信 4.x 本地库读取工具（只读）")
+        description=description)
     p.add_argument("--version", "-V", "-v", action="version",
                    version="wechatauto %s" % _version())
     sub = p.add_subparsers(dest="cmd", metavar="子命令")
@@ -566,6 +575,8 @@ def build_parser():
     s.add_argument("--out", help="默认 <会话名>_<日期>.txt（UTF-8）")
 
     s = add("send", cmd_send,
+            "通过微信界面发送文本（Windows 会使用前台键鼠/剪贴板；"
+            "macOS 默认后台定向操作、不移动鼠标）" if win else
             "通过微信界面发送文本（需要辅助功能权限，默认后台定向操作、不移动鼠标）")
     s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
     s.add_argument("text", help="要发送的文本")
@@ -590,6 +601,8 @@ def build_parser():
     s.add_argument("--json", action="store_true")
 
     s = add("send-voice", cmd_send_voice,
+            "发送语音：Windows 提供音频文件时默认回退为普通文件附件；"
+            "其他平台经虚拟麦克风切成 1–60 秒语音条" if win else
             "发送语音：提供音频文件时经 BlackHole 虚拟麦克风切成 1–60 秒语音条；"
             "省略文件时用当前麦克风录制 --duration 秒")
     s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
@@ -604,6 +617,8 @@ def build_parser():
     s.add_argument("--json", action="store_true")
 
     s = add("post-moment", cmd_post_moment,
+            "发表朋友圈（Windows 暂不支持；macOS 支持纯文字或文字+1–9张图片）"
+            if win else
             "发表朋友圈（纯文字或文字+1–9张图片，需要辅助功能权限）")
     s.add_argument("text", nargs="?", default="",
                    help="朋友圈正文；只发图片时可省略")

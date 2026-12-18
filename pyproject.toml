@@ -5,17 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "wechatauto-replica"
 version = "1.3.0.10"
-description = "macOS 微信 4.x 本地数据读取库：SQLCipher 数据库解密、消息/媒体/朋友圈读取、macOS 密钥提取"
+description = "微信 4.x 本地数据读取与界面发送工具（macOS / Windows）：SQLCipher 数据库解密、消息/媒体/朋友圈读取、Windows 进程内存密钥扫描"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "Apache-2.0"
 authors = [{ name = "wechatauto-replica" }]
-keywords = ["wechat", "weixin", "wechat4", "macos", "sqlcipher", "readonly"]
+keywords = ["wechat", "weixin", "wechat4", "macos", "windows", "sqlcipher", "readonly"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: MacOS X",
+    "Environment :: Win32 (MS Windows)",
     "Natural Language :: Chinese (Simplified)",
     "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
@@ -30,6 +32,15 @@ dependencies = [
     "cryptography>=41.0.0",
     "imageio-ffmpeg>=0.4.9",
     "zstandard>=0.19.0",
+    "pywin32>=305; sys_platform == 'win32'",
+    "psutil>=5.9.0; sys_platform == 'win32'",
+    "pyperclip>=1.8.2; sys_platform == 'win32'",
+    "pypinyin>=0.48.0; sys_platform == 'win32'",
+    "winsdk>=1.0.0b10; sys_platform == 'win32' and python_version < '3.11'",
+    "winrt-runtime>=3.1.0; sys_platform == 'win32' and python_version >= '3.11'",
+    "winrt-Windows.Media.Ocr>=3.1.0; sys_platform == 'win32' and python_version >= '3.11'",
+    "winrt-Windows.Graphics.Imaging>=3.1.0; sys_platform == 'win32' and python_version >= '3.11'",
+    "winrt-Windows.Storage>=3.1.0; sys_platform == 'win32' and python_version >= '3.11'",
 ]
 
 [project.scripts]
@@ -44,4 +55,4 @@ Issues = "https://github.com/xiaoyumuxi/wechatauto-macos/issues"
 include = ["wechatauto*"]
 
 [tool.setuptools.package-data]
-wechatauto = ["py.typed"]
+wechatauto = ["py.typed", "bin/silkdec.exe", "bin/README.md", "bin/main_dec.c", "bin/build.cmd"]
