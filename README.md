@@ -1,15 +1,15 @@
 # wechatauto-replica（macOS）
 
-macOS 微信 4.x 本地数据读取与发送工具（CLI + Python 库）：SQLCipher 数据库解密、会话/消息/联系人/群成员读取、文本导出、本地图片/语音/文件解密、朋友圈读取、新消息监听、ChatLab 同步、macOS 专用的数据库密钥提取，以及通过微信界面发送文本/附件/图片/语音。
+macOS 微信 4.x 本地数据读取与发送工具（CLI + Python 库）：SQLCipher 数据库解密、会话/消息/联系人/群成员读取、文本导出、本地图片/语音/文件解密、朋友圈读取与发表、新消息监听、ChatLab 同步、macOS 专用的数据库密钥提取，以及通过微信界面发送文本/附件/图片/语音。
 
-> 仅支持 **macOS**（密钥提取工具要求 Apple Silicon arm64）。读取路径只读，不修改微信数据；可选的 `send*` 命令 / `WeChatSender` 通过 macOS Accessibility 接口操作已登录微信窗口（默认不会触发）。发送本地音频为语音条优先使用回环虚拟声卡，找不到时默认回退为文件附件。
+> 仅支持 **macOS**（密钥提取工具要求 Apple Silicon arm64）。读取路径只读，不修改微信数据；可选的 `send*` / `post-moment` 命令与 `WeChatSender` 通过 macOS Accessibility 接口操作已登录微信窗口（默认不会触发）。发送本地音频为语音条优先使用回环虚拟声卡，找不到时默认回退为文件附件。
 
 ## 环境要求
 
 - macOS，微信 4.x 已登录（读取时建议保持微信运行）
 - Python 3.9+
 - 给运行 Python 的终端授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）
-- 使用 `send*` / `WeChatSender` 时，还需给终端授予 **辅助功能权限**（系统设置 → 隐私与安全性 → 辅助功能）
+- 使用 `send*`、`post-moment` / `WeChatSender` 时，还需给终端授予 **辅助功能权限**（系统设置 → 隐私与安全性 → 辅助功能）
 - 音频文件发送为语音条（`send-voice <会话> <音频文件>`）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `WECHATAUTO_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）
 - 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）
 
@@ -130,6 +130,27 @@ python -m wechatauto [-h] [--version] 子命令 ...
   ```
 - 安装 BlackHole 2ch 参考：`brew install --cask blackhole-2ch`，之后重启 CoreAudio（`sudo killall coreaudiod`）或重新登录。
 
+### post-moment — 发表朋友圈
+
+```bash
+# 纯文字
+.venv/bin/python -m wechatauto post-moment "今天天气不错"
+
+# 文字 + 图片（--image 可重复，最多 9 张）
+.venv/bin/python -m wechatauto post-moment "图文测试" --image /tmp/a.png --image /tmp/b.jpg
+
+# 只发图片
+.venv/bin/python -m wechatauto post-moment --image /tmp/a.png
+
+# 只校验参数/发表入口，不打开编辑窗口
+.venv/bin/python -m wechatauto post-moment "dry run" --image /tmp/a.png --dry-run --json
+```
+
+- 通过微信「发现 → 朋友圈」的发表入口操作：纯文字使用右键「发表文字」；带图走文件选择框并可用「添加图片」继续添加。
+- 正文最多 8192 个 UTF-16 字符，图片最多 9 张，至少提供文字或一张图片。
+- 发布后用本地 `sns.db` 确认出现新朋友圈，返回 `moment_id` / `create_time`；如果原本不在朋友圈页，结束后切回会话页。
+- 微信已有朋友圈草稿/发表窗口或未关闭的选择框时会拒绝，不覆盖已有内容。
+
 ### images — 下载会话的本机图片
 
 ```bash
@@ -183,19 +204,20 @@ printf '{"jsonrpc":"2.0","id":1,"method":"app.status"}\n' | \
   .venv/bin/python -m wechatauto serve [--account ACCOUNT] [--workers 4] [--python PYTHON]
 ```
 
-stdout 只输出一行一个 JSON，日志走 stderr。支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.*`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`，以及发送方法：
+stdout 只输出一行一个 JSON，日志走 stderr。支持 `ping`、`app.status`、`accounts.list`、`keys.status/keys.extract`、`chats.list`、`messages.page`、`contacts.search`、`groups.*`、`labels.list`、`media.status/media.fetch`、`moments.page` / `moments.interactions` / `moments.post`、`search.*`、`export.run`、`listener.start/stop`、`settings.get/set`，以及发送方法：
 
 - `message.send`：文本
 - `message.send_file`：附件（`chat`、`path`）
 - `message.send_image`：图片（`chat`、`path`）
 - `message.send_voice`：语音（`chat` + `duration` 或 `path`；带 `path` 时支持 `fallback` 布尔值）
+- `moments.post`：发表朋友圈（`text` 可选、`images` 图片路径数组最多 9 张、`dry_run`）
 - 所有发送方法支持 `dry_run=true`
 
 `messages.page` 支持 `cursor=[sort_seq, shard, local_id]` 游标翻页，每条消息带 `sender_name`。
 
 ### 别名与交互菜单
 
-中文/短别名：`体检`/`诊断`、`会话`/`列表`/`ls`、`消息`/`看消息`/`msg`/`读`、`导出`/`存`、`图片`/`下载图片`/`图`/`dl`、`听`/`监听`、`朋友圈`、`发送`/`发`、`发送文件`/`发文件`、`发送图片`/`发图片`、`发送语音`/`发语音`。
+中文/短别名：`体检`/`诊断`、`会话`/`列表`/`ls`、`消息`/`看消息`/`msg`/`读`、`导出`/`存`、`图片`/`下载图片`/`图`/`dl`、`听`/`监听`、`朋友圈`、`发送`/`发`、`发送文件`/`发文件`、`发送图片`/`发图片`、`发送语音`/`发语音`、`发朋友圈`/`发表朋友圈`/`朋友圈发送`。
 
 不带子命令运行 `.venv/bin/python -m wechatauto` 会进入交互菜单。
 
@@ -224,6 +246,8 @@ WeChatSender(db).send_file("filehelper", "/tmp/report.pdf")
 WeChatSender(db).send_image("filehelper", "/tmp/photo.png")
 WeChatSender(db).send_voice("filehelper", duration=3.0)          # 麦克风现场录制
 WeChatSender(db).send_voice_file("filehelper", "/tmp/voice.wav") # 1–60 秒音频→语音条
+WeChatSender(db).post_moment("今天天气不错")                       # 纯文字朋友圈
+WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈图片最多 9 张
 ```
 
 其他只读接口：
@@ -255,18 +279,19 @@ WeChatSender(db).send_voice_file("filehelper", "/tmp/voice.wav") # 1–60 秒音
 - 仅支持 macOS；`macos_keys` 仅支持 Apple Silicon（arm64）原生运行。
 - 读取路径只读：不改备注、不操作朋友圈点赞/评论、不下载原图。
 - 发送会驱动本机微信界面，需要「辅助功能」权限；按显示名搜索且要求唯一，重名会话需先改备注/昵称；目标会话输入框必须为空。
-- 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `WECHATAUTO_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`，不支持超过 60 秒或朋友圈发布。
+- 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `WECHATAUTO_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`，不支持超过 60 秒。
+- 朋友圈发表支持纯文字或文字 + 1–9 张图片（jpg/jpeg/png/gif/webp/bmp/heic/heif/tif/tiff），正文最多 8192 个 UTF-16 字符；通过「发现 → 朋友圈」界面发表，并读取本地 `sns.db` 确认新动态。已有朋友圈草稿或未关闭的选择框时会拒绝操作。
 - 语音转 WAV 需要自备 `silkdec`：设置 `WECHATAUTO_SILKDEC=/path/to/silkdec` 或放到 `PATH`；找不到时保留 `.silk` 原文件。
 - 微信大版本更新可能改变数据库/界面结构；密钥提取依赖 `CCKeyDerivationPBKDF` 与当前登录流程，若失败请先运行 `doctor` 查看状态。
 
 ## 测试
 
 ```bash
-# Python：113 个离线测试
+# Python：115 个离线测试
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-离线测试覆盖：SQLCipher 页 1 HMAC 校验、密钥缓存封装、消息内容格式化、媒体文件类型/身份、图片密钥探针、RPC 协议、FTS5 搜索索引、ChatLab 转换/同步、发送目标解析/虚拟声卡路由与兜底逻辑等。
+离线测试覆盖：SQLCipher 页 1 HMAC 校验、密钥缓存封装、消息内容格式化、媒体文件类型/身份、图片密钥探针、RPC 协议、FTS5 搜索索引、ChatLab 转换/同步、发送目标解析/虚拟声卡路由与兜底逻辑、朋友圈参数校验等。
 
 ## 致谢与许可
 
