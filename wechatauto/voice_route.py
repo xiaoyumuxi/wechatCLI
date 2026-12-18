@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
-"""本地音频 → 临时虚拟麦克风（BlackHole）→ 微信语音条的路由辅助。
+"""本地音频 → 临时虚拟麦克风 → 微信语音条的路由辅助。
 
 用于把 1–60 秒的音频文件送进微信录音输入：
 
 1. 用 ffmpeg 把输入音频解码为 48kHz/双声道 PCM WAV，并校验时长；
-2. 用 CoreAudio 临时把系统默认输入设备切到本机已安装的 BlackHole；
-3. 用 ffmpeg 的 ``audiotoolbox`` 输出把音频实时播放到 BlackHole；
+2. 用 CoreAudio 临时把系统默认输入设备切到本机可用的回环虚拟声卡；
+3. 用 ffmpeg 的 ``audiotoolbox`` 输出把音频实时播放到同一虚拟声卡；
 4. 调用方在结束后恢复原来的默认输入设备。
 
-不安装驱动、不修改系统配置。需要本机已有 BlackHole 2ch（或其它 BlackHole
-虚拟声卡）以及 ffmpeg（项目依赖 imageio-ffmpeg 自带，或 PATH 中提供）。
+优先自动识别 BlackHole，同时支持 Soundflower / Loopback Audio / VB-Cable
+等常见回环驱动；也可用环境变量 ``WECHATAUTO_VOICE_DEVICE`` 指定声卡名
+（精确名或子串）。找不到可用声卡时抛 :class:`VoiceRouteUnavailable`，由
+上层决定回退为普通附件还是报错。
+
+不安装驱动、不修改系统配置。ffmpeg 优先使用项目依赖自带的 imageio-ffmpeg，
+其次使用 PATH 中的 ffmpeg。
 """
 from __future__ import annotations
 
@@ -35,6 +40,26 @@ _FFMPEG_DECODE_LIMIT = "61.0"
 _CA = None
 _CF = None
 _CORE_READY = False
+_LOOPBACK_HINTS = (
+    "blackhole",
+    "soundflower",
+    "loopback audio",
+    "vb-cable",
+    "cable input",
+    "virtual audio cable",
+    "virtualaudio",
+)
+VOICE_DEVICE_INSTALL_HINT = (
+    "可安装 BlackHole 2ch：`brew install --cask blackhole-2ch`，"
+    "然后重启 CoreAudio（`sudo killall coreaudiod`）或重新登录；"
+    "也可设置环境变量 WECHATAUTO_VOICE_DEVICE=<已有回环声卡名>。"
+)
+
+
+class VoiceRouteUnavailable(WechatautoError):
+    """缺少可用的回环虚拟声卡或 ffmpeg，无法搭建虚拟麦克风链路。"""
+
+
 _COREAUDIO_PATH = "/System/Library/Frameworks/CoreAudio.framework/CoreAudio"
 _COREFOUNDATION_PATH = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 _K_AUDIO_OBJECT_SYSTEM_OBJECT = 1
@@ -138,18 +163,48 @@ def list_output_devices() -> List[Tuple[int, str]]:
     return result
 
 
-def find_blackhole_device() -> Dict[str, object]:
-    """查找已安装的 BlackHole 虚拟声卡（优先 BlackHole 2ch）。"""
-    devices = list_output_devices()
-    for preferred in ("BlackHole 2ch", "BlackHole 16ch", "BlackHole 64ch"):
+def choose_loopback_device(devices: List[Tuple[int, str]],
+                           preferred: Optional[str] = None) -> Optional[Dict[str, object]]:
+    """从 CoreAudio 设备列表中选出回环虚拟声卡；纯函数便于离线测试。"""
+    if not devices:
+        return None
+    if preferred:
+        wanted = preferred.strip().lower()
         for dev_id, name in devices:
-            if name == preferred:
+            if name.lower() == wanted:
                 return {"id": dev_id, "name": name}
-    for dev_id, name in devices:
-        if name.startswith("BlackHole"):
-            return {"id": dev_id, "name": name}
-    raise WechatautoError(
-        "未找到 BlackHole 虚拟声卡；请先安装 BlackHole 2ch 再发送音频语音条")
+        for dev_id, name in devices:
+            if wanted in name.lower():
+                return {"id": dev_id, "name": name}
+        return None
+    for hint in _LOOPBACK_HINTS:
+        for dev_id, name in devices:
+            if hint in name.lower():
+                return {"id": dev_id, "name": name}
+    return None
+
+
+def find_loopback_device(preferred: Optional[str] = None) -> Dict[str, object]:
+    """查找可用回环虚拟声卡；优先 BlackHole，也支持其它常见驱动。"""
+    if preferred is None:
+        preferred = os.environ.get("WECHATAUTO_VOICE_DEVICE", "").strip() or None
+    devices = list_output_devices()
+    chosen = choose_loopback_device(devices, preferred)
+    if chosen:
+        return chosen
+    if preferred:
+        raise VoiceRouteUnavailable(
+            "未找到指定回环声卡「%s」（已安装：%s）；%s"
+            % (preferred, ", ".join(n for _, n in devices if n) or "无",
+               VOICE_DEVICE_INSTALL_HINT))
+    raise VoiceRouteUnavailable(
+        "未找到可用回环虚拟声卡（BlackHole / Soundflower / Loopback Audio / VB-Cable）；%s"
+        % VOICE_DEVICE_INSTALL_HINT)
+
+
+def find_blackhole_device() -> Dict[str, object]:
+    """兼容旧名：查找 BlackHole 或其它已安装的回环虚拟声卡。"""
+    return find_loopback_device()
 
 
 def get_default_input_device_id() -> int:
@@ -187,7 +242,13 @@ def _find_ffmpeg() -> str:
     exe = shutil.which("ffmpeg")
     if exe:
         return exe
-    raise WechatautoError("未找到 ffmpeg：请安装 imageio-ffmpeg 或在 PATH 中提供 ffmpeg")
+    raise VoiceRouteUnavailable(
+        "未找到 ffmpeg：请重新安装项目依赖（imageio-ffmpeg）或在 PATH 中提供 ffmpeg")
+
+
+def find_ffmpeg() -> str:
+    """项目内可用的 ffmpeg 可执行文件路径。"""
+    return _find_ffmpeg()
 
 
 def validate_audio_duration(seconds: float) -> float:
@@ -225,12 +286,12 @@ def ffmpeg_output_device_index(ffmpeg: str, device_name: str) -> int:
         result = subprocess.run(
             cmd, capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise WechatautoError("调用 ffmpeg 枚举输出设备失败: %s" % exc)
+        raise VoiceRouteUnavailable("调用 ffmpeg 枚举输出设备失败: %s" % exc)
     devices = parse_ffmpeg_audio_devices((result.stderr or "") + (result.stdout or ""))
     for index, name in devices:
         if name == device_name:
             return index
-    raise WechatautoError(
+    raise VoiceRouteUnavailable(
         "ffmpeg 未找到 CoreAudio 输出设备：%s（可用：%s）"
         % (device_name, ", ".join(str(i) + ":" + n for i, n in devices) or "无"))
 
@@ -355,7 +416,12 @@ def play_audio_to_device(ffmpeg: str, wav_path: str, device_index: int,
 __all__ = [
     "MIN_VOICE_SECONDS",
     "MAX_VOICE_SECONDS",
+    "VOICE_DEVICE_INSTALL_HINT",
+    "VoiceRouteUnavailable",
+    "choose_loopback_device",
+    "find_loopback_device",
     "find_blackhole_device",
+    "find_ffmpeg",
     "get_default_input_device_id",
     "set_default_input_device_id",
     "list_output_devices",
