@@ -402,6 +402,28 @@ def cmd_moments(args):
     return 0
 
 
+def cmd_post_moment(args):
+    db = _db()
+    from wechatauto.sender import WeChatSender
+    try:
+        result = WeChatSender(db).post_moment(
+            args.text or "", images=args.image or [],
+            dry_run=args.dry_run)
+    except Exception as exc:
+        return _die("发送失败：%s" % exc)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.dry_run:
+        print("校验通过：朋友圈 %d 字，%d 张图片，未发布（dry-run）"
+              % (len(result.get("text") or ""), result.get("image_count", 0)))
+    else:
+        print("已发表朋友圈：%d 字，%d 张图片"
+              % (len(result.get("text") or ""), result.get("image_count", 0)))
+        if result.get("moment_id"):
+            print("朋友圈 ID：%s" % result.get("moment_id"))
+    return 0
+
+
 def _parse_hhmm(value):
     try:
         hh, mm = value.strip().split(":", 1)
@@ -581,6 +603,16 @@ def build_parser():
                    help="缺少虚拟声卡/ffmpeg 时直接失败，不回退为普通文件附件")
     s.add_argument("--json", action="store_true")
 
+    s = add("post-moment", cmd_post_moment,
+            "发表朋友圈（纯文字或文字+1–9张图片，需要辅助功能权限）")
+    s.add_argument("text", nargs="?", default="",
+                   help="朋友圈正文；只发图片时可省略")
+    s.add_argument("--image", action="append", default=[],
+                   help="图片路径，可重复指定（最多 9 张）")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只校验文字/图片与朋友圈发表入口，不打开编辑窗口")
+    s.add_argument("--json", action="store_true")
+
     s = add("images", cmd_images, "下载某个会话的本机图片（解密本地缓存）")
     s.add_argument("chat")
     s.add_argument("--limit", type=int, default=50)
@@ -649,6 +681,8 @@ ALIASES = {
     "发送文件": "send-file", "发文件": "send-file",
     "发送图片": "send-image", "发图片": "send-image",
     "发送语音": "send-voice", "发语音": "send-voice",
+    "发朋友圈": "post-moment", "发表朋友圈": "post-moment",
+    "朋友圈发送": "post-moment",
 }
 
 _MENU = (
