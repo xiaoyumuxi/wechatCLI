@@ -49,9 +49,9 @@ dependencies = [
 wechatauto = "wechatauto.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/xiaoyumuxi/wechatauto-macos"
-Repository = "https://github.com/xiaoyumuxi/wechatauto-macos"
-Issues = "https://github.com/xiaoyumuxi/wechatauto-macos/issues"
+Homepage = "https://github.com/xiaoyumuxi/wechatauto-replica"
+Repository = "https://github.com/xiaoyumuxi/wechatauto-replica"
+Issues = "https://github.com/xiaoyumuxi/wechatauto-replica/issues"
 
 [tool.setuptools.packages.find]
 include = ["wechatauto*"]

@@ -12,7 +12,7 @@
 - macOS 或 Windows x64，微信 4.x 已登录（读取时建议保持微信运行；Windows 进程内存扫描需与微信同一用户会话）
 - Python 3.9+
 - **macOS**：给运行 Python 的终端授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）；使用 `send*`、`post-moment` / `WeChatSender` 时还需授予 **辅助功能权限**
-- **Windows**：安装依赖后直接运行；发送依赖包内坐标/OCR/UIA 依赖（`pywin32`、`psutil`、`pyperclip`、`uiautomation`、`pypinyin`、WinRT OCR 等，已按平台标记写入 `pyproject.toml`），需要微信主窗口可见且桌面已解锁
+- **Windows**：安装依赖后直接运行；发送依赖包内坐标/OCR/UIA 依赖（`pywin32`、`psutil`、`pyperclip`、`uiautomation`、`pypinyin`、WinRT OCR 等，已按平台标记写入 `pyproject.toml`），需要微信主窗口可见且桌面已解锁；发送需在当前交互桌面会话运行（SSH 服务会话无法读取微信窗口）
 - 音频文件发送为语音条（`send-voice <会话> <音频文件>`，macOS）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `WECHATAUTO_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）；Windows 当前默认回退为附件
 - macOS 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）；Windows 无需退出微信
 
@@ -169,7 +169,7 @@ python -m wechatauto [-h] [--version] 子命令 ...
 .venv/bin/python -m wechatauto images <chat> [--limit 50] [--out DIR] [--tier {original,full,best,mid,thumb}]
 ```
 
-只解密本机已缓存的图片，不驱动微信界面；默认保存到 `~/Documents/wechatauto_media`。
+只解密本机已缓存的图片，不驱动微信界面；默认保存到 `~/Documents/wechatauto_media`（Windows 为 `%USERPROFILE%\Documents\wechatauto_media`）。
 
 ### listen — 监听新消息
 
@@ -197,14 +197,14 @@ python -m wechatauto [-h] [--version] 子命令 ...
 # 查看 ChatLab API / 游标状态
 .venv/bin/python -m wechatauto chatlab status
 
-# 安装 / 卸载每日定时同步
+# 安装 / 卸载每日定时同步（仅 macOS LaunchAgent）
 .venv/bin/python -m wechatauto chatlab schedule --install [--time 05:00] [--python PYTHON]
 .venv/bin/python -m wechatauto chatlab schedule --uninstall
 ```
 
 - `--account` 指定微信账号目录名（默认最近活跃账号）。
 - `--chat` 只同步某一会话；`--full` 忽略已有游标重新全量推送（ChatLab 按 `platformMessageId` 去重）。
-- 日常增量按 `sort_seq` 游标同步，中断可续跑；状态文件默认在 `~/Library/Application Support/wechatauto-macos/chatlab_sync.json`。
+- 日常增量按 `sort_seq` 游标同步，中断可续跑；状态文件默认在 `~/Library/Application Support/wechatauto-macos/chatlab_sync.json`（Windows 为 `%LOCALAPPDATA%\wechatauto-macos\chatlab_sync.json`）；Windows 可手动运行 `chatlab sync`。
 - 多账号按账号目录隔离密钥与状态键；支持 `merge.senders` / `merge.account_names` 合并会话映射。
 - 日志：`~/Library/Logs/wechatauto-chatlab-sync.log`；LaunchAgent：`~/Library/LaunchAgents/com.wechatauto.chatlab-sync.plist`。
 - ChatLab API 默认 `127.0.0.1:3110`，Token 从 `~/.chatlab/settings/api-server.json` 或 `CHATLAB_API_TOKEN` 读取；API 未启动时会尝试 `open -a ChatLab`。
