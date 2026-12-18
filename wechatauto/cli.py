@@ -262,9 +262,14 @@ def _print_media_send_result(result, as_json):
                      result.get("username")))
         return
     if kind == "voice":
-        print("已发送语音 %.1f 秒 -> %s（%s）"
-              % (result.get("duration", 0), result.get("display_name"),
-                 result.get("username")))
+        if result.get("source") == "file":
+            print("已发送语音 %.1f 秒（%s）-> %s（%s）"
+                  % (result.get("duration", 0), result.get("file_name"),
+                     result.get("display_name"), result.get("username")))
+        else:
+            print("已发送语音 %.1f 秒 -> %s（%s）"
+                  % (result.get("duration", 0), result.get("display_name"),
+                     result.get("username")))
     else:
         print("已发送%s %s -> %s（%s）"
               % (label, result.get("file_name"), result.get("display_name"),
@@ -300,9 +305,15 @@ def cmd_send_image(args):
 def cmd_send_voice(args):
     db = _db()
     from wechatauto.sender import WeChatSender
+    sender = WeChatSender(db)
     try:
-        result = WeChatSender(db).send_voice(
-            args.chat, duration=args.duration, dry_run=args.dry_run)
+        path = getattr(args, "path", None)
+        if path:
+            result = sender.send_voice_file(
+                args.chat, path, dry_run=args.dry_run)
+        else:
+            result = sender.send_voice(
+                args.chat, duration=args.duration, dry_run=args.dry_run)
     except Exception as exc:
         return _die("发送失败：%s" % exc)
     _print_media_send_result(result, args.json)
@@ -543,12 +554,15 @@ def build_parser():
     s.add_argument("--json", action="store_true")
 
     s = add("send-voice", cmd_send_voice,
-            "点击微信发语音按钮，用当前麦克风录制并发送语音消息")
+            "发送语音：提供音频文件时经 BlackHole 虚拟麦克风切成 1–60 秒语音条；"
+            "省略文件时用当前麦克风录制 --duration 秒")
     s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
+    s.add_argument("path", nargs="?",
+                   help="本地音频文件（1–60 秒，wav/mp3/m4a/aiff 等）；省略则麦克风录音")
     s.add_argument("--duration", type=float, default=3.0,
-                   help="录音秒数（1–60，默认 3）")
+                   help="麦克风录音秒数（1–60，默认 3；提供音频文件时忽略）")
     s.add_argument("--dry-run", action="store_true",
-                   help="只校验目标会话与发语音按钮，不开始录音")
+                   help="只校验目标会话、音频与虚拟声卡，不录音/播放")
     s.add_argument("--json", action="store_true")
 
     s = add("images", cmd_images, "下载某个会话的本机图片（解密本地缓存）")

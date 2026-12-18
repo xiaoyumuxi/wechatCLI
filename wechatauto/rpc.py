@@ -811,12 +811,19 @@ class RpcServer:
         chat = params.get("chat") or params.get("username")
         if not isinstance(chat, str) or not chat.strip():
             raise RpcError(-32602, "缺少参数: chat")
-        duration = _float_param(params, "duration", 3.0, 1.0, 60.0)
         timeout = _float_param(params, "timeout", 5.0, 1.0, 60.0)
         db = self._get_db()
         from wechatauto.sender import WeChatSender
+        sender = WeChatSender(db, timeout=timeout)
         try:
-            return WeChatSender(db, timeout=timeout).send_voice(
+            if "path" in params and params.get("path") is not None:
+                path = params.get("path")
+                if not isinstance(path, str) or not path.strip():
+                    raise RpcError(-32602, "缺少参数: path")
+                return sender.send_voice_file(
+                    chat.strip(), path, dry_run=bool(params.get("dry_run")))
+            duration = _float_param(params, "duration", 3.0, 1.0, 60.0)
+            return sender.send_voice(
                 chat.strip(), duration=duration,
                 dry_run=bool(params.get("dry_run")))
         except RpcError:

@@ -455,6 +455,10 @@ class TestMessageSend(RpcTestBase):
                 calls.append(("voice", chat, duration, dry_run))
                 return {"sent": not dry_run, "dry_run": dry_run, "kind": "voice"}
 
+            def send_voice_file(self, chat, path, dry_run=False):
+                calls.append(("voice_file", chat, path, dry_run))
+                return {"sent": not dry_run, "dry_run": dry_run, "kind": "voice"}
+
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "message.send_file",
              "params": {"chat": "A"}},
@@ -468,6 +472,10 @@ class TestMessageSend(RpcTestBase):
              "params": {"chat": "A", "duration": "abc"}},
             {"jsonrpc": "2.0", "id": 6, "method": "message.send_voice",
              "params": {"chat": "A", "duration": 61}},
+            {"jsonrpc": "2.0", "id": 7, "method": "message.send_voice",
+             "params": {"chat": "A", "path": "/tmp/voice.wav", "dry_run": True}},
+            {"jsonrpc": "2.0", "id": 8, "method": "message.send_voice",
+             "params": {"chat": "A", "path": "  "}},
         ]
         with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
             out = self.run_rpc(reqs, workers=1)
@@ -478,11 +486,14 @@ class TestMessageSend(RpcTestBase):
         self.assertTrue(by_id[4]["result"]["dry_run"])
         self.assertEqual(by_id[5]["error"]["code"], -32602)
         self.assertTrue(by_id[6]["result"]["sent"])
+        self.assertTrue(by_id[7]["result"]["dry_run"])
+        self.assertEqual(by_id[8]["error"]["code"], -32602)
         self.assertEqual(calls, [
             ("file", "A", "/tmp/a.txt", False),
             ("image", "A", "/tmp/a.png", True),
             ("voice", "A", 2.5, True),
             ("voice", "A", 60.0, False),
+            ("voice_file", "A", "/tmp/voice.wav", True),
         ])
 
 

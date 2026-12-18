@@ -510,6 +510,21 @@ def _chat_row_titles(app) -> List[str]:
         _release(win)
 
 
+def _confirm_voice_sent(app, before_rows: List[str], timeout: float) -> bool:
+    deadline = time.monotonic() + max(1.0, timeout)
+    while time.monotonic() < deadline:
+        still = _find_voice_preview_send(app)
+        still_present = bool(still)
+        if still:
+            _release(still)
+        after_rows = _chat_row_titles(app)
+        if (not still_present and after_rows and after_rows != before_rows
+                and after_rows[-1].startswith("语音")):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def _find_identifier(app, ident: str):
     """在所有 AX 窗口中查找指定 identifier，返回 retain 后的元素。"""
     windows = _get_array(app, "AXWindows")
@@ -1238,10 +1253,10 @@ class WeChatSender:
 
     def send_voice(self, chat: str, duration: float = 3.0,
                    dry_run: bool = False) -> Dict[str, object]:
-        """按住微信「发语音」按钮录制麦克风并发送语音消息。
+        """点击微信「发语音」按钮录制麦克风并发送语音消息。
 
-        注意：这是通过微信界面录音发送，录制内容来自当前系统麦克风，不是把
-        任意本地音频文件转换成语音消息；其他音频可作为附件用 send_file 发送。
+        注意：这是实时录麦克风；发送本地音频文件为语音条请用
+        :meth:`send_voice_file`。
         """
         db = self._db()
         username, display = resolve_target(db, chat)
@@ -1253,6 +1268,157 @@ class WeChatSender:
                 username, display, seconds, bool(dry_run))
         finally:
             _SEND_LOCK.release()
+
+    def send_voice_file(self, chat: str, path: str,
+                        dry_run: bool = False) -> Dict[str, object]:
+        """把 1–60 秒本地音频文件切成微信语音条发送。
+
+        通过临时虚拟麦克风（BlackHole）回环：ffmpeg 解码音频并播放到
+        BlackHole 输出，同时把系统默认输入短暂切到 BlackHole 供微信录制，
+        结束后恢复原输入设备。支持 ffmpeg 可解码的 wav/mp3/m4a/aiff 等格式。
+        """
+        from .voice_route import (
+            ffmpeg_output_device_index, find_blackhole_device,
+            prepared_voice_audio,
+        )
+        db = self._db()
+        username, display = resolve_target(db, chat)
+        if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
+            raise WechatautoError("另一个界面发送操作正在进行")
+        try:
+            with prepared_voice_audio(path) as audio:
+                bh = find_blackhole_device()
+                output_index = ffmpeg_output_device_index(
+                    str(audio["ffmpeg"]), str(bh["name"]))
+                return self._send_voice_file_locked(
+                    username, display, audio, bh, output_index, bool(dry_run))
+        finally:
+            _SEND_LOCK.release()
+
+    def _send_voice_file_locked(self, username: str, display: str, audio: dict,
+                                blackhole: dict, output_index: int,
+                                dry_run: bool) -> Dict[str, object]:
+        from .voice_route import (
+            get_default_input_device_id, play_audio_to_device,
+            set_default_input_device_id,
+        )
+        _ensure_libs()
+        if not _has_accessibility():
+            raise WechatautoError(
+                "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
+        pid, app_path = _find_wechat_process(self.app_path)
+        _activate(pid, app_path, self.timeout)
+        with _AxApp(pid) as holder:
+            app = holder.ref
+            if not _wait_main_window(app, self.timeout):
+                raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
+            before = _main_state(app)
+            previous_chat = str(before.get("chat") or "")
+            recording_started = False
+            input_switched = False
+            original_input = None
+            base = {
+                "kind": "voice", "source": "file",
+                "username": username, "display_name": display,
+                "path": audio["source_path"], "file_name": audio["file_name"],
+                "source_size": audio["source_size"],
+                "duration": audio["duration"],
+                "virtual_device": blackhole["name"],
+            }
+            try:
+                _open_chat(app, pid, display, self.timeout)
+                state = _main_state(app)
+                if state["chat"] != display:
+                    raise WechatautoError("当前会话不是「%s」" % display)
+                if not state["has_input"]:
+                    raise WechatautoError("没有找到聊天输入框")
+                if state["draft"]:
+                    raise WechatautoError("目标会话输入框已有草稿，请先清空或保存")
+                button = _find_voice_start(app)
+                if not button:
+                    raise WechatautoError("没有找到「发语音」按钮")
+                try:
+                    center = _element_center(button)
+                finally:
+                    _release(button)
+                if not center:
+                    raise WechatautoError("无法定位「发语音」按钮")
+                if dry_run:
+                    return {
+                        **base, "sent": False, "dry_run": True,
+                        "previous_chat": previous_chat,
+                        "restored_previous": self._restore(
+                            app, pid, previous_chat, display),
+                    }
+                original_input = get_default_input_device_id()
+                set_default_input_device_id(int(blackhole["id"]))
+                input_switched = True
+                if get_default_input_device_id() != int(blackhole["id"]):
+                    raise WechatautoError("切换默认输入设备到 BlackHole 失败")
+                time.sleep(0.25)
+                before_rows = _chat_row_titles(app)
+                recording_started = True
+                _click_point(center[0], center[1], pid)
+                preview = None
+                preview_found = False
+                deadline = time.monotonic() + max(1.0, self.timeout)
+                while time.monotonic() < deadline:
+                    preview = _find_voice_preview_send(app)
+                    if preview:
+                        _release(preview)
+                        preview = None
+                        preview_found = True
+                        break
+                    time.sleep(0.05)
+                if not preview_found:
+                    raise WechatautoError(
+                        "语音录制后未出现「发送语音」按钮，请检查麦克风权限与虚拟声卡")
+                play_audio_to_device(
+                    str(audio["ffmpeg"]), str(audio["wav_path"]),
+                    int(output_index), float(audio["duration"]),
+                    timeout=max(15.0, float(audio["duration"]) + 15.0))
+                time.sleep(0.05)
+                preview = _find_voice_preview_send(app)
+                if preview:
+                    try:
+                        _click_element(preview, pid)
+                    finally:
+                        _release(preview)
+                if not _confirm_voice_sent(app, before_rows, self.timeout):
+                    raise WechatautoError(
+                        "已播放音频并提交语音，但未确认新语音消息，发送结果未知，请检查微信")
+                assert original_input is not None
+                set_default_input_device_id(int(original_input))
+                input_switched = False
+                restored = self._restore(app, pid, previous_chat, display)
+                return {
+                    **base, "sent": True, "dry_run": False,
+                    "previous_chat": previous_chat,
+                    "restored_previous": restored,
+                }
+            except Exception:
+                try:
+                    if recording_started:
+                        _cancel_voice_preview(app, pid)
+                except Exception:
+                    pass
+                if input_switched and original_input is not None:
+                    try:
+                        set_default_input_device_id(int(original_input))
+                        input_switched = False
+                    except Exception:
+                        pass
+                try:
+                    self._restore(app, pid, previous_chat, display)
+                except Exception:
+                    pass
+                raise
+            finally:
+                if input_switched and original_input is not None:
+                    try:
+                        set_default_input_device_id(int(original_input))
+                    except Exception:
+                        pass
 
     def _send_voice_locked(self, username: str, display: str,
                            duration: float, dry_run: bool) -> Dict[str, object]:
@@ -1270,7 +1436,7 @@ class WeChatSender:
             previous_chat = str(before.get("chat") or "")
             recording_started = False
             base = {
-                "kind": "voice", "username": username,
+                "kind": "voice", "source": "microphone", "username": username,
                 "display_name": display, "duration": duration,
             }
             try:
@@ -1324,24 +1490,7 @@ class WeChatSender:
                     _click_element(preview, pid)
                 finally:
                     _release(preview)
-                sent = False
-                deadline = time.monotonic() + max(1.0, self.timeout)
-                while time.monotonic() < deadline:
-                    still = _find_voice_preview_send(app)
-                    still_present = bool(still)
-                    if still:
-                        _release(still)
-                    after_rows = _chat_row_titles(app)
-                    new_voice = any(
-                        title.startswith("语音") and (
-                            index >= len(before_rows) or before_rows[index] != title)
-                        for index, title in enumerate(after_rows)
-                    ) or (len(after_rows) > len(before_rows) and after_rows[-1].startswith("语音"))
-                    if not still_present and new_voice:
-                        sent = True
-                        break
-                    time.sleep(0.1)
-                if not sent:
+                if not _confirm_voice_sent(app, before_rows, self.timeout):
                     raise WechatautoError(
                         "已点击发送语音但未确认新语音消息，发送结果未知，请检查微信")
                 restored = self._restore(app, pid, previous_chat, display)
