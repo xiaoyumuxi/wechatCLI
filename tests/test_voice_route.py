@@ -35,6 +35,26 @@ class TestVoiceRoute(unittest.TestCase):
             voice_route.parse_ffmpeg_audio_devices(text),
             [(0, "BlackHole 2ch")])
 
+    def test_choose_loopback_device_prefers_known_and_honors_override(self):
+        devices = [
+            (1, "MacBook Air麦克风"),
+            (2, "Soundflower (2ch)"),
+            (3, "BlackHole 2ch"),
+            (4, "Custom Loop 1"),
+        ]
+        self.assertEqual(
+            voice_route.choose_loopback_device(devices),
+            {"id": 3, "name": "BlackHole 2ch"})
+        self.assertEqual(
+            voice_route.choose_loopback_device(devices, "Soundflower"),
+            {"id": 2, "name": "Soundflower (2ch)"})
+        self.assertEqual(
+            voice_route.choose_loopback_device(devices, "custom loop"),
+            {"id": 4, "name": "Custom Loop 1"})
+        self.assertIsNone(voice_route.choose_loopback_device(devices, "Nope"))
+        self.assertIsNone(
+            voice_route.choose_loopback_device([(1, "MacBook Air麦克风")]))
+
     def test_duration_bounds(self):
         self.assertEqual(voice_route.validate_audio_duration(1), 1.0)
         self.assertEqual(voice_route.validate_audio_duration(60), 60.0)
