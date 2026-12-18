@@ -566,7 +566,7 @@ def build_parser():
     s.add_argument("--out", help="默认 <会话名>_<日期>.txt（UTF-8）")
 
     s = add("send", cmd_send,
-            "通过微信界面发送文本（需要辅助功能权限，会激活微信窗口）")
+            "通过微信界面发送文本（需要辅助功能权限，默认后台定向操作、不移动鼠标）")
     s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
     s.add_argument("text", help="要发送的文本")
     s.add_argument("--dry-run", action="store_true",

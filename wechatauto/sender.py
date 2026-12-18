@@ -3,12 +3,15 @@
 
 只通过 macOS Accessibility API 操作已登录的微信窗口：
 
-1. 激活微信，在左侧搜索框输入会话显示名，要求搜索结果唯一；
+1. 优先在当前会话列表里点开目标会话；不在可见列表时再临时切到前台用搜索框；
 2. 打开会话并确认当前会话名一致、输入框为空；
 3. 文本：写入聊天输入框并点击「发送」；
 4. 附件/图片：通过「发送文件」选择框选中本地文件，确认附件进入输入框后发送；
 5. 语音：点击「发语音」按钮用当前麦克风录制指定秒数，再点击「发送语音」。
 
+默认使用 SkyLight 进程定向事件(``SLEventPostToPid``):鼠标点击和键盘输入只投递给
+微信进程，不移动系统鼠标、不切换前台应用。只有当前会话列表没有目标时才临时
+激活微信搜索(结束会恢复原前台应用)。
 不注入微信进程、不修改 /Applications/WeChat.app、不写微信数据库。
 需要给运行 Python 的终端授予「辅助功能」权限。接收仍由只读数据库读取和
 :class:`wechatauto.db.Listener` 提供。
@@ -40,7 +43,10 @@ _SHIFT_MASK = 1 << 17    # kCGEventFlagMaskShift
 _CF = None
 _AS = None
 _CG = None
+_SL = None
 _LIBS_READY = False
+_SL_READY = False
+_HAS_AX_WINDOW_ID = False
 _ATTRS: Dict[str, int] = {}
 
 
@@ -54,7 +60,7 @@ class _CGSize(ctypes.Structure):
 
 def _ensure_libs() -> None:
     """延迟加载 macOS 框架，避免仅导入模块就依赖运行环境。"""
-    global _CF, _AS, _CG, _LIBS_READY
+    global _CF, _AS, _CG, _LIBS_READY, _HAS_AX_WINDOW_ID
     if _LIBS_READY:
         return
     if sys.platform != "darwin":
@@ -110,6 +116,13 @@ def _ensure_libs() -> None:
     _AS.AXUIElementSetAttributeValue.restype = i32
     _AS.AXValueGetValue.argtypes = [p, i32, p]
     _AS.AXValueGetValue.restype = ctypes.c_bool
+    _AS.AXUIElementPerformAction.argtypes = [p, p]
+    _AS.AXUIElementPerformAction.restype = i32
+    get_window = getattr(_AS, "_AXUIElementGetWindow", None)
+    if get_window is not None:
+        get_window.argtypes = [p, ctypes.POINTER(u32)]
+        get_window.restype = i32
+        _HAS_AX_WINDOW_ID = True
 
     _CG.CGEventSourceCreate.argtypes = [u32]
     _CG.CGEventSourceCreate.restype = p
@@ -117,8 +130,6 @@ def _ensure_libs() -> None:
     _CG.CGEventSourceSetLocalEventsSuppressionInterval.restype = None
     _CG.CGEventCreateMouseEvent.argtypes = [p, u32, _CGPoint, u32]
     _CG.CGEventCreateMouseEvent.restype = p
-    _CG.CGWarpMouseCursorPosition.argtypes = [_CGPoint]
-    _CG.CGWarpMouseCursorPosition.restype = i32
     _CG.CGEventSetIntegerValueField.argtypes = [p, u32, ctypes.c_int64]
     _CG.CGEventSetIntegerValueField.restype = None
     _CG.CGEventSetDoubleValueField.argtypes = [p, u32, dbl]
@@ -135,6 +146,8 @@ def _ensure_libs() -> None:
     _CG.CGEventPost.restype = None
     _CG.CGEventPostToPid.argtypes = [i32, p]
     _CG.CGEventPostToPid.restype = None
+    _CG.CGEventSetWindowLocation.argtypes = [p, dbl, dbl]
+    _CG.CGEventSetWindowLocation.restype = None
     _LIBS_READY = True
 
 
@@ -231,6 +244,11 @@ def _set_str(element, name: str, value: str) -> bool:
         _release(ref)
 
 
+def _perform_action(element, action: str = "AXPress") -> bool:
+    """执行原生 Accessibility 动作(如 AXPress)，不移动鼠标。"""
+    return _AS.AXUIElementPerformAction(element, _attr_key(action)) == 0
+
+
 def _get_point(element, name: str):
     ref = _copy_attr(element, name)
     if not ref:
@@ -289,6 +307,12 @@ def _main_window(app):
                     return win
             finally:
                 _release_all(els)
+        # 发现页/朋友圈页没有会话列表，仍以标题识别主窗口。
+        for win in windows:
+            if (_get_str(win, "AXRole") == "AXWindow"
+                    and _get_str(win, "AXTitle") in ("微信", "WeChat")):
+                _CF.CFRetain(win)
+                return win
     finally:
         _release_all(windows)
     return None
@@ -384,34 +408,142 @@ def _focused_textarea(app):
         _release(ref)
 
 
-def _click_point(x: float, y: float, pid: Optional[int] = None) -> None:
-    if pid is not None and _frontmost_pid() != pid:
-        raise WechatautoError("微信不在前台，已取消操作")
-    source = _CG.CGEventSourceCreate(0)  # kCGEventSourceStateCombinedSessionState
-    point = _CGPoint(x, y)
-    move = down = up = None
+def _ensure_skylight() -> bool:
+    """延迟加载 SkyLight 私有事件投递接口；不可用时退回公开接口。"""
+    global _SL, _SL_READY
+    if _SL_READY:
+        return _SL is not None
+    _SL_READY = True
+    if sys.platform != "darwin":
+        return False
     try:
-        if source:
-            _CG.CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0)
-        move = _CG.CGEventCreateMouseEvent(source, 5, point, 0)  # kCGEventMouseMoved
-        down = _CG.CGEventCreateMouseEvent(source, 1, point, 0)  # kCGEventLeftMouseDown
-        up = _CG.CGEventCreateMouseEvent(source, 2, point, 0)    # kCGEventLeftMouseUp
-        if not move or not down or not up:
-            raise WechatautoError("创建鼠标事件失败")
-        for event, pressure in ((down, 1.0), (up, 0.0)):
-            _CG.CGEventSetIntegerValueField(event, 1, 1)  # kCGMouseEventClickState
-            _CG.CGEventSetDoubleValueField(event, 2, pressure)  # kCGMouseEventPressure
-        _CG.CGWarpMouseCursorPosition(point)
-        _CG.CGEventPost(0, move)  # kCGHIDEventTap
-        time.sleep(0.08)
-        _CG.CGEventPost(0, down)
-        time.sleep(0.1)
-        _CG.CGEventPost(0, up)
+        lib = ctypes.CDLL(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight")
+        lib.SLEventPostToPid.argtypes = [ctypes.c_int32, ctypes.c_void_p]
+        lib.SLEventPostToPid.restype = None
+        _SL = lib
+    except OSError:
+        _SL = None
+    return _SL is not None
+
+
+def _post_event_to_pid(pid: int, event) -> None:
+    """把事件定向投递给微信进程；优先 SkyLight，不经过真实 HID 光标。"""
+    if _ensure_skylight():
+        _SL.SLEventPostToPid(pid, event)
+    else:
+        _CG.CGEventPostToPid(pid, event)
+
+
+def _window_for_point(pid: int, x: float, y: float):
+    """返回包含屏幕点的最小窗口 (window_id, (x0, y0))。
+
+    AXSheet(朋友圈编辑器/系统文件选择框)有自己的 CGWindowID，必须按 sheet
+    的局部坐标投递，否则事件会落到主窗口的错误位置。
+    """
+    if not _HAS_AX_WINDOW_ID:
+        return None
+    try:
+        with _AxApp(pid) as holder:
+            windows = _get_array(holder.ref, "AXWindows")
+    except Exception:
+        return None
+    candidates: List[Tuple[float, int, Tuple[float, float]]] = []
+    seen = set()
+    try:
+        def consider(element) -> None:
+            pos = _get_point(element, "AXPosition")
+            size = _get_point(element, "AXSize")
+            if not pos or not size or size[0] <= 0 or size[1] <= 0:
+                return
+            if not (pos[0] <= x <= pos[0] + size[0]
+                    and pos[1] <= y <= pos[1] + size[1]):
+                return
+            wid = ctypes.c_uint32()
+            if _AS._AXUIElementGetWindow(element, ctypes.byref(wid)) != 0:
+                return
+            window_id = int(wid.value)
+            if window_id in seen:
+                return
+            seen.add(window_id)
+            candidates.append((size[0] * size[1], window_id, pos))
+
+        for win in windows:
+            consider(win)
+            els = _all_elements(
+                win, skip_subtrees=("chat_message_list", "session_list"))
+            try:
+                for el in els:
+                    if _get_str(el, "AXRole") in ("AXSheet", "AXPopover"):
+                        consider(el)
+            finally:
+                _release_all(els)
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        _, window_id, pos = candidates[0]
+        return window_id, pos
     finally:
-        _release(move)
-        _release(down)
-        _release(up)
+        _release_all(windows)
+
+
+def _background_click_point(x: float, y: float, pid: int,
+                            button: int = 0) -> bool:
+    """进程定向点击：不移动系统鼠标，也不要求微信在前台。"""
+    target = _window_for_point(pid, x, y)
+    if not target:
+        return False
+    window_id, origin = target
+    source = _CG.CGEventSourceCreate(1)  # kCGEventSourceStateHIDSystemState
+    if not source:
+        return False
+    right = button == 1
+    cg_button = 1 if right else 0
+    down_type = 3 if right else 1   # right/left MouseDown
+    up_type = 4 if right else 2     # right/left MouseUp
+    click_group = int(time.time() * 1000) & 0x7FFFFFFF
+    local_x = x - origin[0]
+    local_y = y - origin[1]
+    try:
+        _CG.CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0)
+        events = (
+            (5, 2, 0.0, 0.03),          # MouseMoved
+            (down_type, 3, 1.0, 0.05),
+            (up_type, 3, 0.0, 0.03),
+        )
+        for kind, phase, pressure, delay in events:
+            event = _CG.CGEventCreateMouseEvent(
+                source, kind, _CGPoint(x, y), cg_button)
+            if not event:
+                return False
+            try:
+                fields = (
+                    (0, phase), (1, 1 if kind != 5 else 0), (3, cg_button),
+                    (7, 3), (40, pid), (51, window_id), (91, window_id),
+                    (92, window_id), (58, click_group),
+                )
+                for field, value in fields:
+                    _CG.CGEventSetIntegerValueField(event, field, value)
+                _CG.CGEventSetDoubleValueField(event, 2, pressure)
+                _CG.CGEventSetFlags(event, 0)
+                _CG.CGEventSetWindowLocation(event, local_x, local_y)
+                _post_event_to_pid(pid, event)
+            finally:
+                _release(event)
+            time.sleep(delay)
+        return True
+    finally:
         _release(source)
+
+
+def _click_point(x: float, y: float, pid: Optional[int] = None,
+                 button: int = 0) -> None:
+    if pid is None:
+        raise WechatautoError("缺少微信进程 pid")
+    _ensure_libs()
+    if _background_click_point(x, y, pid, button=button):
+        return
+    raise WechatautoError("无法定位微信窗口中的点击目标，已取消操作")
 
 
 def _utf16_chunks(text: str, limit: int = 20) -> List[str]:
@@ -438,16 +570,19 @@ def _post_text_chunk(pid: int, chunk: str) -> None:
     if n <= 0:
         return
     units = (ctypes.c_uint16 * n)(*struct.unpack("<%dH" % n, raw))
-    event = _CG.CGEventCreateKeyboardEvent(None, 0, True)
+    source = _CG.CGEventSourceCreate(1)
+    event = _CG.CGEventCreateKeyboardEvent(source or None, 0, True)
     if not event:
+        _release(source)
         raise WechatautoError("创建键盘事件失败")
     try:
         _CG.CGEventKeyboardSetUnicodeString(event, n, units)
-        _CG.CGEventPostToPid(pid, event)
+        _post_event_to_pid(pid, event)
         _CG.CGEventSetType(event, 11)  # kCGEventKeyUp
-        _CG.CGEventPostToPid(pid, event)
+        _post_event_to_pid(pid, event)
     finally:
         _release(event)
+        _release(source)
 
 
 def _type_text(pid: int, text: str) -> None:
@@ -457,32 +592,44 @@ def _type_text(pid: int, text: str) -> None:
 
 
 def _press_key(pid: int, keycode: int) -> None:
-    down = _CG.CGEventCreateKeyboardEvent(None, keycode, True)
-    up = _CG.CGEventCreateKeyboardEvent(None, keycode, False)
+    source = _CG.CGEventSourceCreate(1)
+    down = _CG.CGEventCreateKeyboardEvent(source or None, keycode, True)
+    up = _CG.CGEventCreateKeyboardEvent(source or None, keycode, False)
     try:
         if down:
-            _CG.CGEventPostToPid(pid, down)
+            _post_event_to_pid(pid, down)
         if up:
-            _CG.CGEventPostToPid(pid, up)
+            _post_event_to_pid(pid, up)
     finally:
         _release(down)
         _release(up)
+        _release(source)
 
 
 def _press_key_hid(pid: int, keycode: int, flags: int = 0) -> None:
-    """向当前前台微信窗口发送真实键盘事件（快捷键/对话框用）。"""
-    if _frontmost_pid() != pid:
-        raise WechatautoError("微信不在前台，已取消操作")
+    """发送快捷键/对话框按键，不移动鼠标。
+
+    微信在前台时走全局 HID 事件，确保微信文件选择框等系统模态窗口收到；
+    微信在后台时走进程定向事件，避免抢走用户当前应用的键盘焦点。
+    """
+    _ensure_libs()
+    foreground = _frontmost_pid() == pid
+    source = _CG.CGEventSourceCreate(1) if not foreground else None
     for down in (True, False):
-        event = _CG.CGEventCreateKeyboardEvent(None, keycode, down)
+        event = _CG.CGEventCreateKeyboardEvent(source, keycode, down)
         if not event:
+            _release(source)
             raise WechatautoError("创建键盘事件失败")
         try:
             _CG.CGEventSetFlags(event, flags)
-            _CG.CGEventPost(0, event)  # kCGHIDEventTap
+            if foreground:
+                _CG.CGEventPost(0, event)  # kCGHIDEventTap，仅键盘不移动鼠标
+            else:
+                _post_event_to_pid(pid, event)
         finally:
             _release(event)
         time.sleep(0.04)
+    _release(source)
 
 
 def _chat_row_titles(app) -> List[str]:
@@ -620,6 +767,51 @@ def _frontmost_pid() -> Optional[int]:
         return None
 
 
+def _front_application_info() -> Optional[Tuple[int, str]]:
+    """返回当前前台应用的 (pid, .app 路径)，用于临时激活后恢复。"""
+    try:
+        front = subprocess.run(
+            ["/usr/bin/lsappinfo", "front"],
+            capture_output=True, text=True, timeout=3, check=False).stdout.strip()
+        if not front:
+            return None
+        info = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", front],
+            capture_output=True, text=True, timeout=3, check=False).stdout
+        matched = re.search(r"\bpid\s*=\s*(\d+)", info)
+        if not matched:
+            return None
+        path = re.search(r'bundle path="([^"]+)"', info)
+        return int(matched.group(1)), path.group(1) if path else ""
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _restore_front_application(info: Optional[Tuple[int, str]],
+                               timeout: float) -> None:
+    if not info:
+        return
+    pid, bundle = info
+    if not pid or not bundle or not os.path.exists(bundle):
+        return
+    if _frontmost_pid() == pid:
+        return
+    try:
+        _activate(pid, bundle, min(max(1.0, timeout), 3.0))
+    except Exception:
+        pass
+
+
+def _restore_front_if_wechat(info: Optional[Tuple[int, str]], wechat_pid: int,
+                             timeout: float) -> None:
+    """仅当操作意外把微信留在前台时恢复原应用；用户主动切换时不抢焦点。"""
+    if not info or info[0] == wechat_pid:
+        return
+    if _frontmost_pid() != wechat_pid:
+        return
+    _restore_front_application(info, timeout)
+
+
 def _find_wechat_process(app_path: Optional[str] = None) -> Tuple[int, str]:
     """返回 (主进程 pid, .app 路径)。只选择 /Contents/MacOS/WeChat 主进程。"""
     try:
@@ -720,59 +912,138 @@ def _cancel_search(app, pid: int) -> None:
         pass
 
 
+def _session_item_centers(app, display_name: str) -> List[Tuple[float, float]]:
+    """返回主窗口当前可见会话列表中匹配名称的行中心。"""
+    win = _main_window(app)
+    if not win:
+        return []
+    centers: List[Tuple[float, float]] = []
+    try:
+        els = _all_elements(win, skip_subtrees=("chat_message_list",))
+        try:
+            expected = "session_item_" + display_name
+            for el in els:
+                if _get_str(el, "AXIdentifier") != expected:
+                    continue
+                center = _element_center(el)
+                if center:
+                    centers.append(center)
+        finally:
+            _release_all(els)
+    finally:
+        _release(win)
+    return centers
+
+
+def _ensure_chat_view(app, pid: int, timeout: float) -> bool:
+    if _main_state(app)["has_input"]:
+        return True
+    win = _main_window(app)
+    if not win:
+        return False
+    try:
+        button = _find_button(win, names=("微信", "WeChat", "Chats"))
+        if not button:
+            return False
+        try:
+            _click_element(button, pid)
+        finally:
+            _release(button)
+    finally:
+        _release(win)
+    deadline = time.monotonic() + max(0.5, timeout)
+    while time.monotonic() < deadline:
+        if _main_state(app)["has_input"]:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _open_chat_via_search(app, pid: int, display_name: str,
+                          timeout: float) -> None:
+    previous_front = None
+    activated = False
+    if _frontmost_pid() != pid:
+        previous_front = _front_application_info()
+        _, bundle = _find_wechat_process()
+        _activate(pid, bundle, timeout)
+        activated = True
+    try:
+        state = _main_state(app)
+        if state["chat"] == display_name:
+            return
+        total = max(1.0, timeout)
+        deadline = time.monotonic() + total
+        attempts = 2 if total >= 1.5 else 1
+        matches: List[Tuple[str, float, float]] = []
+        for attempt in range(attempts):
+            if attempt:
+                _cancel_search(app, pid)
+                time.sleep(0.25)
+            center = _search_field_center(app)
+            if not center:
+                raise WechatautoError("微信主窗口里没有找到会话搜索框")
+            _click_point(center[0], center[1], pid)
+            focus_deadline = min(deadline, time.monotonic() + 1.0)
+            focused = False
+            while time.monotonic() < focus_deadline:
+                info = _focused_textarea(app)
+                if info is not None and info[0] != "chat_input_field":
+                    focused = True
+                    break
+                time.sleep(0.05)
+            if not focused:
+                continue
+            _clear_search_field(app)
+            time.sleep(0.05)
+            _type_text(pid, display_name)
+            poll_deadline = min(deadline, time.monotonic() + max(1.0, total / 2.0))
+            while time.monotonic() < poll_deadline:
+                matches = _search_matches(app, display_name)
+                if matches:
+                    break
+                time.sleep(0.1)
+            if matches:
+                break
+        if not matches:
+            _cancel_search(app, pid)
+            raise WechatautoError("未在微信搜索结果中找到会话「%s」" % display_name)
+        if len(matches) != 1:
+            _cancel_search(app, pid)
+            raise WechatautoError(
+                "搜索结果不唯一（%d 项），请先处理重名后再发送" % len(matches))
+        _click_point(matches[0][1], matches[0][2], pid)
+
+        deadline = time.monotonic() + max(0.5, timeout)
+        while time.monotonic() < deadline:
+            state = _main_state(app)
+            if state["chat"] == display_name:
+                return
+            time.sleep(0.1)
+        raise WechatautoError("打开会话「%s」后未能确认当前会话" % display_name)
+    finally:
+        if activated:
+            _restore_front_if_wechat(previous_front, pid, timeout)
+
+
 def _open_chat(app, pid: int, display_name: str, timeout: float) -> None:
     state = _main_state(app)
     if state["chat"] == display_name:
         return
-    total = max(1.0, timeout)
-    deadline = time.monotonic() + total
-    attempts = 2 if total >= 1.5 else 1
-    matches: List[Tuple[str, float, float]] = []
-    for attempt in range(attempts):
-        if attempt:
-            _cancel_search(app, pid)
-            time.sleep(0.25)
-        center = _search_field_center(app)
-        if not center:
-            raise WechatautoError("微信主窗口里没有找到会话搜索框")
-        _click_point(center[0], center[1], pid)
-        focus_deadline = min(deadline, time.monotonic() + 1.0)
-        focused = False
-        while time.monotonic() < focus_deadline:
-            info = _focused_textarea(app)
-            if info is not None and info[0] != "chat_input_field":
-                focused = True
-                break
-            time.sleep(0.05)
-        if not focused:
-            continue
-        _clear_search_field(app)
-        time.sleep(0.05)
-        _type_text(pid, display_name)
-        poll_deadline = min(deadline, time.monotonic() + max(1.0, total / 2.0))
-        while time.monotonic() < poll_deadline:
-            matches = _search_matches(app, display_name)
-            if matches:
-                break
-            time.sleep(0.1)
-        if matches:
-            break
-    if not matches:
-        _cancel_search(app, pid)
-        raise WechatautoError("未在微信搜索结果中找到会话「%s」" % display_name)
-    if len(matches) != 1:
-        _cancel_search(app, pid)
-        raise WechatautoError(
-            "搜索结果不唯一（%d 项），请先处理重名后再发送" % len(matches))
-    _click_point(matches[0][1], matches[0][2], pid)
-
-    deadline = time.monotonic() + max(0.5, timeout)
-    while time.monotonic() < deadline:
+    if not state["has_input"]:
+        _ensure_chat_view(app, pid, timeout)
         state = _main_state(app)
         if state["chat"] == display_name:
             return
-        time.sleep(0.1)
-    raise WechatautoError("打开会话「%s」后未能确认当前会话" % display_name)
+    centers = _session_item_centers(app, display_name)
+    if len(centers) == 1:
+        _click_point(centers[0][0], centers[0][1], pid)
+        deadline = time.monotonic() + min(1.0, max(0.3, timeout))
+        while time.monotonic() < deadline:
+            if _main_state(app)["chat"] == display_name:
+                return
+            time.sleep(0.05)
+    _open_chat_via_search(app, pid, display_name, timeout)
 
 
 def _wait_main_window(app, timeout: float) -> bool:
@@ -784,6 +1055,17 @@ def _wait_main_window(app, timeout: float) -> bool:
             return True
         time.sleep(0.1)
     return False
+
+
+def _ensure_main_window(app, pid: int, app_path: str, timeout: float) -> bool:
+    """后台模式优先：窗口已存在时不激活微信，仅窗口缺失时打开。"""
+    if _wait_main_window(app, min(max(0.15, timeout * 0.1), 0.5)):
+        return True
+    try:
+        _activate(pid, app_path, timeout)
+    except WechatautoError:
+        return False
+    return _wait_main_window(app, timeout)
 
 
 class _AxApp:
@@ -934,7 +1216,8 @@ def _dismiss_open_panel(app, pid: int) -> bool:
         button = _find_button(panel, names=("取消", "Cancel"))
         if button:
             try:
-                _click_element(button, pid)
+                if not _perform_action(button):
+                    _click_element(button, pid)
             except Exception:
                 pass
             _release(button)
@@ -1059,7 +1342,8 @@ def _select_file_with_picker(app, pid: int, path: str, file_name: str,
     if not open_button:
         raise WechatautoError("没有找到文件选择框的「打开」按钮")
     try:
-        _click_element(open_button, pid)
+        if not _perform_action(open_button):
+            _click_element(open_button, pid)
     finally:
         _release(open_button)
 
@@ -1200,10 +1484,10 @@ class WeChatSender:
             raise WechatautoError(
                 "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
         pid, app_path = _find_wechat_process(self.app_path)
-        _activate(pid, app_path, self.timeout)
+        previous_front = _front_application_info()
         with _AxApp(pid) as holder:
             app = holder.ref
-            if not _wait_main_window(app, self.timeout):
+            if not _ensure_main_window(app, pid, app_path, self.timeout):
                 raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
             before = _main_state(app)
             previous_chat = str(before.get("chat") or "")
@@ -1231,6 +1515,8 @@ class WeChatSender:
                     }
                 if _has_identifier(app, "open-panel") or _has_identifier(app, "GoToWindow"):
                     raise WechatautoError("微信已有打开的文件选择框，请先关闭后再发送")
+                if _frontmost_pid() != pid:
+                    _activate(pid, app_path, self.timeout)
                 picker_started = True
                 _select_file_with_picker(app, pid, full, name, self.timeout)
                 mode = _submit_selected_file(app, pid, display, name, self.timeout)
@@ -1250,6 +1536,8 @@ class WeChatSender:
                 except Exception:
                     pass
                 raise
+            finally:
+                _restore_front_if_wechat(previous_front, pid, self.timeout)
 
     def send_voice(self, chat: str, duration: float = 3.0,
                    dry_run: bool = False) -> Dict[str, object]:
@@ -1342,10 +1630,10 @@ class WeChatSender:
             raise WechatautoError(
                 "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
         pid, app_path = _find_wechat_process(self.app_path)
-        _activate(pid, app_path, self.timeout)
+        previous_front = _front_application_info()
         with _AxApp(pid) as holder:
             app = holder.ref
-            if not _wait_main_window(app, self.timeout):
+            if not _ensure_main_window(app, pid, app_path, self.timeout):
                 raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
             before = _main_state(app)
             previous_chat = str(before.get("chat") or "")
@@ -1454,6 +1742,7 @@ class WeChatSender:
                         set_default_input_device_id(int(original_input))
                     except Exception:
                         pass
+                _restore_front_if_wechat(previous_front, pid, self.timeout)
 
     def _send_voice_locked(self, username: str, display: str,
                            duration: float, dry_run: bool) -> Dict[str, object]:
@@ -1462,10 +1751,10 @@ class WeChatSender:
             raise WechatautoError(
                 "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
         pid, app_path = _find_wechat_process(self.app_path)
-        _activate(pid, app_path, self.timeout)
+        previous_front = _front_application_info()
         with _AxApp(pid) as holder:
             app = holder.ref
-            if not _wait_main_window(app, self.timeout):
+            if not _ensure_main_window(app, pid, app_path, self.timeout):
                 raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
             before = _main_state(app)
             previous_chat = str(before.get("chat") or "")
@@ -1542,6 +1831,8 @@ class WeChatSender:
                 except Exception:
                     pass
                 raise
+            finally:
+                _restore_front_if_wechat(previous_front, pid, self.timeout)
 
     def _send_locked(self, username: str, display: str, text: str,
                      dry_run: bool) -> Dict[str, object]:
@@ -1550,10 +1841,10 @@ class WeChatSender:
             raise WechatautoError(
                 "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
         pid, app_path = _find_wechat_process(self.app_path)
-        _activate(pid, app_path, self.timeout)
+        previous_front = _front_application_info()
         with _AxApp(pid) as holder:
             app = holder.ref
-            if not _wait_main_window(app, self.timeout):
+            if not _ensure_main_window(app, pid, app_path, self.timeout):
                 raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
             before = _main_state(app)
             previous_chat = str(before.get("chat") or "")
@@ -1616,6 +1907,8 @@ class WeChatSender:
                 except Exception:
                     pass
                 raise
+            finally:
+                _restore_front_if_wechat(previous_front, pid, self.timeout)
 
     @staticmethod
     def _clear_draft(app) -> None:

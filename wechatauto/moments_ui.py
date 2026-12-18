@@ -176,25 +176,32 @@ def _ensure_moments_feed(app, pid: int, timeout: float) -> bool:
     """确保当前显示朋友圈列表；返回是否由本函数切换了视图。"""
     if _has_moments_feed(app):
         return False
-    win = _main_app_window(app)
-    if not win:
-        raise WechatautoError("没有找到微信主窗口")
-    try:
-        if not _click_button_in(win, _TITLE_DISCOVER, pid):
-            raise WechatautoError("没有找到「发现」侧栏按钮")
-    finally:
-        ui._release(win)
-    if _wait_moments_feed(app, timeout):
-        return True
-    # 发现页可能停留在视频号/搜一搜等子页，点左侧「朋友圈」。
-    win = _main_app_window(app)
-    if win:
+    deadline = time.monotonic() + max(1.0, timeout)
+    clicked_discover = False
+    while time.monotonic() < deadline:
+        if _has_moments_feed(app):
+            return True
+        win = _main_app_window(app)
+        if not win:
+            raise WechatautoError("没有找到微信主窗口")
         try:
-            _click_button_in(win, _TITLE_MOMENTS, pid)
+            moments_button = ui._find_button(win, names=_TITLE_MOMENTS)
+            if moments_button:
+                center = ui._element_center(moments_button)
+                ui._release(moments_button)
+                if center:
+                    ui._click_point(center[0], center[1], pid)
+                    if _wait_moments_feed(
+                            app, max(1.0, deadline - time.monotonic())):
+                        return True
+                    continue
+            if not clicked_discover:
+                if not _click_button_in(win, _TITLE_DISCOVER, pid):
+                    raise WechatautoError("没有找到「发现」侧栏按钮")
+                clicked_discover = True
         finally:
             ui._release(win)
-    if _wait_moments_feed(app, timeout):
-        return True
+        time.sleep(0.1)
     raise WechatautoError("未能打开微信「朋友圈」页面")
 
 
@@ -211,33 +218,7 @@ def _restore_chat_view(app, pid: int, timeout: float) -> bool:
 
 
 def _right_click_point(x: float, y: float, pid: int) -> None:
-    if ui._frontmost_pid() != pid:
-        raise WechatautoError("微信不在前台，已取消操作")
-    source = ui._CG.CGEventSourceCreate(0)
-    point = ui._CGPoint(x, y)
-    move = down = up = None
-    try:
-        if source:
-            ui._CG.CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0)
-        move = ui._CG.CGEventCreateMouseEvent(source, 5, point, 0)
-        down = ui._CG.CGEventCreateMouseEvent(source, 3, point, 1)  # right down
-        up = ui._CG.CGEventCreateMouseEvent(source, 4, point, 1)    # right up
-        if not move or not down or not up:
-            raise WechatautoError("创建右键事件失败")
-        for event, pressure in ((down, 1.0), (up, 0.0)):
-            ui._CG.CGEventSetIntegerValueField(event, 1, 1)
-            ui._CG.CGEventSetDoubleValueField(event, 2, pressure)
-        ui._CG.CGWarpMouseCursorPosition(point)
-        ui._CG.CGEventPost(0, move)
-        time.sleep(0.08)
-        ui._CG.CGEventPost(0, down)
-        time.sleep(0.08)
-        ui._CG.CGEventPost(0, up)
-    finally:
-        ui._release(move)
-        ui._release(down)
-        ui._release(up)
-        ui._release(source)
+    ui._click_point(x, y, pid, button=1)
 
 
 # ---------------------------------------------------------------------------
@@ -402,7 +383,8 @@ def _pick_path_in_open_panel(app, pid: int, path: str, timeout: float) -> None:
     if not open_button:
         raise WechatautoError("没有找到文件选择框的「打开」按钮")
     try:
-        ui._click_element(open_button, pid)
+        if not ui._perform_action(open_button):
+            ui._click_element(open_button, pid)
     finally:
         ui._release(open_button)
     deadline = time.monotonic() + max(1.0, timeout)
@@ -585,9 +567,11 @@ def post_moment(db, text: str = "", images=None, dry_run: bool = False,
         raise WechatautoError(
             "需要给运行 Python 的终端授予「辅助功能」权限（系统设置 → 隐私与安全性 → 辅助功能）")
     pid, app_path_actual = ui._find_wechat_process(app_path)
-    ui._activate(pid, app_path_actual, timeout)
+    previous_front = ui._front_application_info()
     with ui._AxApp(pid) as holder:
         app = holder.ref
+        if not ui._ensure_main_window(app, pid, app_path_actual, timeout):
+            raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
         was_moments = _has_moments_feed(app)
         navigated = False
         published_clicked = False
@@ -618,6 +602,8 @@ def post_moment(db, text: str = "", images=None, dry_run: bool = False,
 
             before_ids = _moment_snapshot(db)
             if normalized_images:
+                if ui._frontmost_pid() != pid:
+                    ui._activate(pid, app_path_actual, timeout)
                 composer = _open_image_composer(
                     app, pid, normalized_images, timeout)
             else:
@@ -691,6 +677,8 @@ def post_moment(db, text: str = "", images=None, dry_run: bool = False,
             except Exception:
                 pass
             raise
+        finally:
+            ui._restore_front_if_wechat(previous_front, pid, timeout)
 
 
 def delete_latest_own_moment(db, marker_text: Optional[str] = None,
@@ -708,9 +696,11 @@ def delete_latest_own_moment(db, marker_text: Optional[str] = None,
         raise WechatautoError("另一个界面发送操作正在进行")
     try:
         pid, app_path_actual = ui._find_wechat_process(app_path)
-        ui._activate(pid, app_path_actual, timeout)
+        previous_front = ui._front_application_info()
         with ui._AxApp(pid) as holder:
             app = holder.ref
+            if not ui._ensure_main_window(app, pid, app_path_actual, timeout):
+                raise WechatautoError("微信主窗口未就绪，请先打开微信主界面")
             was_moments = _has_moments_feed(app)
             try:
                 if not was_moments:
@@ -841,6 +831,8 @@ def delete_latest_own_moment(db, marker_text: Optional[str] = None,
                 except Exception:
                     pass
                 raise
+            finally:
+                ui._restore_front_if_wechat(previous_front, pid, timeout)
     finally:
         ui._SEND_LOCK.release()
 
