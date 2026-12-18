@@ -11,7 +11,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto import sender, voice_route  # noqa: E402
+from wechatauto import moments_ui, sender, voice_route  # noqa: E402
 from wechatauto.exceptions import WechatautoError  # noqa: E402
 
 
@@ -177,6 +177,42 @@ class TestAttachmentAndVoiceValidation(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(WechatautoError):
                     sender.validate_voice_seconds(bad)
+
+
+class TestMomentValidation(unittest.TestCase):
+    def test_moment_text_and_images_rules(self):
+        self.assertEqual(moments_ui.validate_moment_text(None), "")
+        self.assertEqual(moments_ui.validate_moment_text("你好\n世界"), "你好\n世界")
+        with self.assertRaises(WechatautoError):
+            moments_ui.validate_moment_text("bad\x00text")
+        with self.assertRaises(WechatautoError):
+            moments_ui.validate_moment_text("a" * 8193)
+        self.assertEqual(len(moments_ui.validate_moment_text("😀" * 4096)), 4096)
+        self.assertEqual(moments_ui.validate_moment_images(None), [])
+        with self.assertRaises(WechatautoError):
+            moments_ui.validate_moment_images("not-a-list")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pngs = []
+            for index in range(10):
+                path = os.path.join(tmp, "p%d.png" % index)
+                with open(path, "wb") as f:
+                    f.write(b"png")
+                pngs.append(path)
+            txt = os.path.join(tmp, "note.txt")
+            with open(txt, "wb") as f:
+                f.write(b"x")
+            self.assertEqual(len(moments_ui.validate_moment_images(pngs[:9])), 9)
+            with self.assertRaises(WechatautoError):
+                moments_ui.validate_moment_images(pngs)
+            with self.assertRaises(WechatautoError):
+                moments_ui.validate_moment_images([txt])
+            with self.assertRaises(WechatautoError):
+                moments_ui._normalize_input("  ", [])
+            text, images = moments_ui._normalize_input("", [pngs[0]])
+            self.assertEqual((text, len(images)), ("", 1))
+            text, images = moments_ui._normalize_input("图文", [pngs[0]])
+            self.assertEqual((text, len(images)), ("图文", 1))
 
 
 if __name__ == "__main__":
