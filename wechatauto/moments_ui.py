@@ -82,7 +82,7 @@ def _normalize_input(text, images) -> Tuple[str, List[str]]:
 # AX 基础操作
 # ---------------------------------------------------------------------------
 def _find_in_any_window(app, predicate):
-    windows = ui._get_array(app, "AXWindows")
+    windows = ui._application_windows(app)
     try:
         for win in windows:
             els = ui._all_elements(win)
@@ -99,7 +99,7 @@ def _find_in_any_window(app, predicate):
 
 
 def _main_app_window(app):
-    windows = ui._get_array(app, "AXWindows")
+    windows = ui._application_windows(app)
     try:
         for win in windows:
             if ui._get_str(win, "AXTitle") in ("微信", "WeChat"):
@@ -226,7 +226,7 @@ def _right_click_point(x: float, y: float, pid: int) -> None:
 # ---------------------------------------------------------------------------
 def _find_moment_composer(app):
     """查找正在编辑朋友圈的 AXSheet（包含输入框 + 发表/取消按钮）。"""
-    windows = ui._get_array(app, "AXWindows")
+    windows = ui._application_windows(app)
     sheets = []
     try:
         for win in windows:
@@ -338,6 +338,9 @@ def _pick_path_in_open_panel(app, pid: int, path: str, timeout: float) -> None:
     if not panel:
         raise WechatautoError("微信没有打开文件选择框")
     ui._release(panel)
+    if ui._frontmost_pid() != pid:
+        ui._choose_path_in_open_panel(app, pid, path, timeout)
+        return
     ui._press_key_hid(pid, 5, ui._CMD_MASK | ui._SHIFT_MASK)
     field = None
     deadline = time.monotonic() + max(1.0, timeout)
@@ -602,8 +605,6 @@ def post_moment(db, text: str = "", images=None, dry_run: bool = False,
 
             before_ids = _moment_snapshot(db)
             if normalized_images:
-                if ui._frontmost_pid() != pid:
-                    ui._activate(pid, app_path_actual, timeout)
                 composer = _open_image_composer(
                     app, pid, normalized_images, timeout)
             else:

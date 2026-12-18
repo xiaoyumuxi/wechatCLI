@@ -3,15 +3,15 @@
 
 只通过 macOS Accessibility API 操作已登录的微信窗口：
 
-1. 优先在当前会话列表里点开目标会话；不在可见列表时再临时切到前台用搜索框；
+1. 优先在当前会话列表里点开目标会话；不在可见范围时后台滚动会话列表查找；
 2. 打开会话并确认当前会话名一致、输入框为空；
 3. 文本：写入聊天输入框并点击「发送」；
-4. 附件/图片：通过「发送文件」选择框选中本地文件，确认附件进入输入框后发送；
+4. 附件/图片：后台在文件选择框的列视图里选择本地文件，确认附件进入输入框后发送；
 5. 语音：点击「发语音」按钮用当前麦克风录制指定秒数，再点击「发送语音」。
 
-默认使用 SkyLight 进程定向事件(``SLEventPostToPid``):鼠标点击和键盘输入只投递给
-微信进程，不移动系统鼠标、不切换前台应用。只有当前会话列表没有目标时才临时
-激活微信搜索(结束会恢复原前台应用)。
+默认使用 SkyLight 进程定向事件(``SLEventPostToPid``)和 AX 远程 token：鼠标点击、
+键盘输入只投递给微信进程，并可读取其他桌面的微信窗口，不移动系统鼠标、不切换
+用户当前桌面或前台应用。后台无法定位目标且微信不在前台时直接报错，避免切走桌面。
 不注入微信进程、不修改 /Applications/WeChat.app、不写微信数据库。
 需要给运行 Python 的终端授予「辅助功能」权限。接收仍由只读数据库读取和
 :class:`wechatauto.db.Listener` 提供。
@@ -47,7 +47,9 @@ _SL = None
 _LIBS_READY = False
 _SL_READY = False
 _HAS_AX_WINDOW_ID = False
+_HAS_REMOTE_TOKEN = False
 _ATTRS: Dict[str, int] = {}
+_REMOTE_WINDOWS: Dict[int, List[int]] = {}
 
 
 class _CGPoint(ctypes.Structure):
@@ -60,7 +62,7 @@ class _CGSize(ctypes.Structure):
 
 def _ensure_libs() -> None:
     """延迟加载 macOS 框架，避免仅导入模块就依赖运行环境。"""
-    global _CF, _AS, _CG, _LIBS_READY, _HAS_AX_WINDOW_ID
+    global _CF, _AS, _CG, _LIBS_READY, _HAS_AX_WINDOW_ID, _HAS_REMOTE_TOKEN
     if _LIBS_READY:
         return
     if sys.platform != "darwin":
@@ -105,6 +107,8 @@ def _ensure_libs() -> None:
     _CF.CFArrayGetValueAtIndex.restype = p
     _CF.CFBooleanGetValue.argtypes = [p]
     _CF.CFBooleanGetValue.restype = ctypes.c_bool
+    _CF.CFDataCreate.argtypes = [p, ctypes.c_char_p, ctypes.c_long]
+    _CF.CFDataCreate.restype = p
 
     _AS.AXIsProcessTrusted.argtypes = []
     _AS.AXIsProcessTrusted.restype = ctypes.c_bool
@@ -118,6 +122,17 @@ def _ensure_libs() -> None:
     _AS.AXValueGetValue.restype = ctypes.c_bool
     _AS.AXUIElementPerformAction.argtypes = [p, p]
     _AS.AXUIElementPerformAction.restype = i32
+    _AS.AXUIElementGetPid.argtypes = [p, ctypes.POINTER(i32)]
+    _AS.AXUIElementGetPid.restype = i32
+    remote_token = getattr(_AS, "_AXUIElementCreateWithRemoteToken", None)
+    if remote_token is not None:
+        remote_token.argtypes = [p]
+        remote_token.restype = p
+        timeout_fn = getattr(_AS, "AXUIElementSetMessagingTimeout", None)
+        if timeout_fn is not None:
+            timeout_fn.argtypes = [p, ctypes.c_float]
+            timeout_fn.restype = i32
+            _HAS_REMOTE_TOKEN = True
     get_window = getattr(_AS, "_AXUIElementGetWindow", None)
     if get_window is not None:
         get_window.argtypes = [p, ctypes.POINTER(u32)]
@@ -148,6 +163,10 @@ def _ensure_libs() -> None:
     _CG.CGEventPostToPid.restype = None
     _CG.CGEventSetWindowLocation.argtypes = [p, dbl, dbl]
     _CG.CGEventSetWindowLocation.restype = None
+    _CG.CGEventSetLocation.argtypes = [p, _CGPoint]
+    _CG.CGEventSetLocation.restype = None
+    _CG.CGEventCreateScrollWheelEvent2.argtypes = [p, u32, u32, i32, i32, i32]
+    _CG.CGEventCreateScrollWheelEvent2.restype = p
     _LIBS_READY = True
 
 
@@ -295,13 +314,118 @@ def _all_elements(root, skip_subtrees=("chat_message_list", "session_list")) -> 
     return out
 
 
-def _main_window(app):
+def _app_pid(app) -> Optional[int]:
+    if not _AS:
+        return None
+    pid = ctypes.c_int32()
+    if _AS.AXUIElementGetPid(app, ctypes.byref(pid)) == 0:
+        return int(pid.value)
+    return None
+
+
+def _window_id_of(element) -> Optional[int]:
+    if not _HAS_AX_WINDOW_ID:
+        return None
+    wid = ctypes.c_uint32()
+    if _AS._AXUIElementGetWindow(element, ctypes.byref(wid)) != 0:
+        return None
+    return int(wid.value)
+
+
+def _remote_ax_windows(pid: int) -> List[int]:
+    """通过 AX 远程 token 取得跨桌面(Space)的窗口元素并缓存。
+
+    macOS 的 ``AXWindows`` 会省略其他桌面的窗口；_AXUIElementCreateWithRemoteToken
+    可以按 (pid, cocoa magic, element id) 取得对应 AXWindow。
+    """
+    if pid in _REMOTE_WINDOWS:
+        return _REMOTE_WINDOWS[pid]
+    refs: List[int] = []
+    if _HAS_REMOTE_TOKEN:
+        deadline = time.monotonic() + 0.6
+        for element_id in range(0, 2000):
+            if time.monotonic() > deadline:
+                break
+            token = (struct.pack("<II", pid & 0xFFFFFFFF, 0)
+                     + b"ococ"
+                     + struct.pack("<Q", element_id))
+            data = _CF.CFDataCreate(None, token, len(token))
+            if not data:
+                continue
+            element = _AS._AXUIElementCreateWithRemoteToken(data)
+            _release(data)
+            if not element:
+                continue
+            _AS.AXUIElementSetMessagingTimeout(element, 0.05)
+            if _get_str(element, "AXRole") == "AXWindow":
+                _AS.AXUIElementSetMessagingTimeout(element, 0.0)
+                refs.append(element)
+            else:
+                _release(element)
+    _REMOTE_WINDOWS[pid] = refs
+    return refs
+
+
+def _application_windows(app) -> List[int]:
+    """返回当前空间 AXWindows、App 属性窗口与其他桌面 AX 窗口的并集。"""
     windows = _get_array(app, "AXWindows")
+    pid = _app_pid(app)
+    if pid is None:
+        return windows
+    seen = set()
+    for win in windows:
+        wid = _window_id_of(win)
+        if wid is not None:
+            seen.add(wid)
+
+    def add_window(ref) -> None:
+        if _get_str(ref, "AXRole") == "AXWindow":
+            wid = _window_id_of(ref)
+            if wid is not None:
+                if wid in seen:
+                    _release(ref)
+                    return
+                seen.add(wid)
+            windows.append(ref)
+            return
+        _release(ref)
+
+    # AXFocusedWindow/AXMainWindow 不受 Space 过滤；AXChildren 也能补漏。
+    for attr in ("AXFocusedWindow", "AXMainWindow"):
+        ref = _copy_attr(app, attr)
+        if ref:
+            add_window(ref)
+    focused = _copy_attr(app, "AXFocusedUIElement")
+    if focused:
+        ref = _copy_attr(focused, "AXWindow")
+        _release(focused)
+        if ref:
+            add_window(ref)
+    children = _get_array(app, "AXChildren")
+    for child in children:
+        add_window(child)
+    for ref in _remote_ax_windows(pid):
+        if _get_str(ref, "AXRole") != "AXWindow":
+            continue
+        wid = _window_id_of(ref)
+        if wid is not None:
+            if wid in seen:
+                continue
+            seen.add(wid)
+        _CF.CFRetain(ref)
+        windows.append(ref)
+    return windows
+
+
+def _main_window(app):
+    windows = _application_windows(app)
     try:
         for win in windows:
             els = _all_elements(win)
             try:
-                if any(_get_str(el, "AXIdentifier") in ("session_list", "chat_input_field")
+                if any(_get_str(el, "AXIdentifier") in (
+                        "session_list", "chat_input_field", "sns_list",
+                        "main_window_main_splitter_view")
                        for el in els):
                     _CF.CFRetain(win)
                     return win
@@ -421,6 +545,17 @@ def _ensure_skylight() -> bool:
             "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight")
         lib.SLEventPostToPid.argtypes = [ctypes.c_int32, ctypes.c_void_p]
         lib.SLEventPostToPid.restype = None
+        for name, args, result in (
+                ("CGSMainConnectionID", [], ctypes.c_uint32),
+                ("SLSCopyManagedDisplays", [ctypes.c_uint32], ctypes.c_void_p),
+                ("SLSManagedDisplayGetCurrentSpace",
+                 [ctypes.c_uint32, ctypes.c_void_p], ctypes.c_uint64),
+                ("SLSManagedDisplaySetCurrentSpace",
+                 [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint64], ctypes.c_int32)):
+            func = getattr(lib, name, None)
+            if func is not None:
+                func.argtypes = args
+                func.restype = result
         _SL = lib
     except OSError:
         _SL = None
@@ -443,10 +578,15 @@ def _window_for_point(pid: int, x: float, y: float):
     """
     if not _HAS_AX_WINDOW_ID:
         return None
+    windows: List[int] = []
     try:
         with _AxApp(pid) as holder:
             windows = _get_array(holder.ref, "AXWindows")
+            main = _main_window(holder.ref)
+        if main:
+            windows.append(main)
     except Exception:
+        _release_all(windows)
         return None
     candidates: List[Tuple[float, int, Tuple[float, float]]] = []
     seen = set()
@@ -544,6 +684,38 @@ def _click_point(x: float, y: float, pid: Optional[int] = None,
     if _background_click_point(x, y, pid, button=button):
         return
     raise WechatautoError("无法定位微信窗口中的点击目标，已取消操作")
+
+
+def _scroll_point(x: float, y: float, delta: int, pid: int) -> bool:
+    """向目标窗口内屏幕点投递滚轮事件，不移动鼠标、不切换桌面。"""
+    _ensure_libs()
+    target = _window_for_point(pid, x, y)
+    if not target:
+        return False
+    window_id, origin = target
+    source = _CG.CGEventSourceCreate(1)
+    if not source:
+        return False
+    try:
+        event = _CG.CGEventCreateScrollWheelEvent2(
+            source, 1, 1, int(delta), 0, 0)
+        if not event:
+            return False
+        try:
+            for field, value in (
+                    (40, pid), (51, window_id), (91, window_id),
+                    (92, window_id), (7, 3)):
+                _CG.CGEventSetIntegerValueField(event, field, value)
+            _CG.CGEventSetFlags(event, 0)
+            _CG.CGEventSetLocation(event, _CGPoint(x, y))
+            _CG.CGEventSetWindowLocation(
+                event, x - origin[0], y - origin[1])
+            _post_event_to_pid(pid, event)
+        finally:
+            _release(event)
+        return True
+    finally:
+        _release(source)
 
 
 def _utf16_chunks(text: str, limit: int = 20) -> List[str]:
@@ -674,7 +846,7 @@ def _confirm_voice_sent(app, before_rows: List[str], timeout: float) -> bool:
 
 def _find_identifier(app, ident: str):
     """在所有 AX 窗口中查找指定 identifier，返回 retain 后的元素。"""
-    windows = _get_array(app, "AXWindows")
+    windows = _application_windows(app)
     try:
         for win in windows:
             els = _all_elements(win)
@@ -767,8 +939,51 @@ def _frontmost_pid() -> Optional[int]:
         return None
 
 
-def _front_application_info() -> Optional[Tuple[int, str]]:
-    """返回当前前台应用的 (pid, .app 路径)，用于临时激活后恢复。"""
+def _space_snapshot():
+    if not _ensure_skylight():
+        return None
+    try:
+        cid = _SL.CGSMainConnectionID()
+        displays = _SL.SLSCopyManagedDisplays(cid)
+        if not displays:
+            return None
+        try:
+            result = []
+            for index in range(_CF.CFArrayGetCount(displays)):
+                display = _CF.CFArrayGetValueAtIndex(displays, index)
+                space = _SL.SLSManagedDisplayGetCurrentSpace(cid, display)
+                if space:
+                    uuid = _cf_to_str(display)
+                    if uuid:
+                        result.append((uuid, int(space)))
+            return tuple(result) if result else None
+        finally:
+            _release(displays)
+    except Exception:
+        return None
+
+
+def _space_restore(snapshot, settle: float = 0.25) -> None:
+    if not snapshot or not _ensure_skylight():
+        return
+    try:
+        cid = _SL.CGSMainConnectionID()
+        for uuid, space in snapshot:
+            raw = uuid.encode("utf-8")
+            ref = _CF.CFStringCreateWithCString(None, raw, _UTF8)
+            if not ref:
+                continue
+            try:
+                _SL.SLSManagedDisplaySetCurrentSpace(cid, ref, int(space))
+            finally:
+                _release(ref)
+        time.sleep(max(0.0, settle))
+    except Exception:
+        pass
+
+
+def _front_application_info():
+    """返回 (pid, .app 路径, 当前显示桌面的 space 快照)。"""
     try:
         front = subprocess.run(
             ["/usr/bin/lsappinfo", "front"],
@@ -782,29 +997,27 @@ def _front_application_info() -> Optional[Tuple[int, str]]:
         if not matched:
             return None
         path = re.search(r'bundle path="([^"]+)"', info)
-        return int(matched.group(1)), path.group(1) if path else ""
+        return (int(matched.group(1)), path.group(1) if path else "",
+                _space_snapshot())
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
 
-def _restore_front_application(info: Optional[Tuple[int, str]],
-                               timeout: float) -> None:
+def _restore_front_application(info, timeout: float) -> None:
     if not info:
         return
-    pid, bundle = info
-    if not pid or not bundle or not os.path.exists(bundle):
-        return
-    if _frontmost_pid() == pid:
-        return
-    try:
-        _activate(pid, bundle, min(max(1.0, timeout), 3.0))
-    except Exception:
-        pass
+    pid, bundle = info[0], info[1]
+    space = info[2] if len(info) > 2 else None
+    if pid and bundle and os.path.exists(bundle) and _frontmost_pid() != pid:
+        try:
+            _activate(pid, bundle, min(max(1.0, timeout), 3.0))
+        except Exception:
+            pass
+    _space_restore(space)
 
 
-def _restore_front_if_wechat(info: Optional[Tuple[int, str]], wechat_pid: int,
-                             timeout: float) -> None:
-    """仅当操作意外把微信留在前台时恢复原应用；用户主动切换时不抢焦点。"""
+def _restore_front_if_wechat(info, wechat_pid: int, timeout: float) -> None:
+    """仅当操作意外把微信留在前台时恢复原应用与桌面；用户主动切换时不抢焦点。"""
     if not info or info[0] == wechat_pid:
         return
     if _frontmost_pid() != wechat_pid:
@@ -884,7 +1097,7 @@ def search_item_identifier_matches(identifier: str, display_name: str) -> bool:
 
 
 def _search_matches(app, display_name: str) -> List[Tuple[str, float, float]]:
-    windows = _get_array(app, "AXWindows")
+    windows = _application_windows(app)
     matches: List[Tuple[str, float, float]] = []
     try:
         for win in windows:
@@ -912,27 +1125,110 @@ def _cancel_search(app, pid: int) -> None:
         pass
 
 
-def _session_item_centers(app, display_name: str) -> List[Tuple[float, float]]:
-    """返回主窗口当前可见会话列表中匹配名称的行中心。"""
+def _visible_session_items(app) -> Dict[str, List[Tuple[float, float]]]:
+    items: Dict[str, List[Tuple[float, float]]] = {}
     win = _main_window(app)
     if not win:
-        return []
-    centers: List[Tuple[float, float]] = []
+        return items
     try:
         els = _all_elements(win, skip_subtrees=("chat_message_list",))
         try:
-            expected = "session_item_" + display_name
+            viewport = None
             for el in els:
-                if _get_str(el, "AXIdentifier") != expected:
+                if _get_str(el, "AXIdentifier") == "session_list":
+                    pos = _get_point(el, "AXPosition")
+                    size = _get_point(el, "AXSize")
+                    if pos and size and size[0] > 0 and size[1] > 0:
+                        viewport = (pos[0], pos[1], pos[0] + size[0],
+                                    pos[1] + size[1])
+                    break
+            for el in els:
+                ident = _get_str(el, "AXIdentifier")
+                if not ident.startswith("session_item_"):
                     continue
                 center = _element_center(el)
-                if center:
-                    centers.append(center)
+                if not center:
+                    continue
+                if viewport and not (
+                        viewport[0] <= center[0] <= viewport[2]
+                        and viewport[1] <= center[1] <= viewport[3]):
+                    continue
+                items.setdefault(ident, []).append(center)
         finally:
             _release_all(els)
     finally:
         _release(win)
-    return centers
+    return items
+
+
+def _session_item_centers(app, display_name: str) -> List[Tuple[float, float]]:
+    """返回主窗口当前可见会话列表中匹配名称的行中心。"""
+    return _visible_session_items(app).get(
+        "session_item_" + display_name, [])
+
+
+def _scroll_to_find_session(app, pid: int, display_name: str,
+                            timeout: float):
+    """后台滚动会话列表查找目标，返回 (center, net_steps, list_center)。"""
+    step_delta = 30
+    target = "session_item_" + display_name
+    items = _visible_session_items(app)
+    if target in items:
+        return items[target][0], 0, None
+    list_el = _main_window_element(app, "session_list")
+    if not list_el:
+        return None, 0, None
+    try:
+        list_center = _element_center(list_el)
+    finally:
+        _release(list_el)
+    if not list_center:
+        return None, 0, None
+    deadline = time.monotonic() + max(2.0, timeout * 1.8)
+    sig = tuple(sorted(items))
+    net = 0
+    max_steps = 120
+    for _ in range(max_steps):
+        if time.monotonic() >= deadline:
+            break
+        if not _scroll_point(
+                list_center[0], list_center[1], -step_delta, pid):
+            break
+        net -= 1
+        time.sleep(0.07)
+        items = _visible_session_items(app)
+        if target in items:
+            return items[target][0], net, list_center
+        new_sig = tuple(sorted(items))
+        if new_sig == sig:
+            break
+        sig = new_sig
+    for _ in range(max_steps):
+        if time.monotonic() >= deadline:
+            break
+        if not _scroll_point(
+                list_center[0], list_center[1], step_delta, pid):
+            break
+        net += 1
+        time.sleep(0.07)
+        items = _visible_session_items(app)
+        if target in items:
+            return items[target][0], net, list_center
+        new_sig = tuple(sorted(items))
+        if new_sig == sig:
+            break
+        sig = new_sig
+    return None, net, list_center
+
+
+def _restore_session_scroll(pid: int, list_center, net: int) -> None:
+    if not list_center or not net:
+        return
+    delta = -30 if net > 0 else 30
+    for _ in range(min(abs(net), 240)):
+        if not _scroll_point(list_center[0], list_center[1], delta, pid):
+            break
+        time.sleep(0.03)
 
 
 def _ensure_chat_view(app, pid: int, timeout: float) -> bool:
@@ -961,69 +1257,62 @@ def _ensure_chat_view(app, pid: int, timeout: float) -> bool:
 
 def _open_chat_via_search(app, pid: int, display_name: str,
                           timeout: float) -> None:
-    previous_front = None
-    activated = False
     if _frontmost_pid() != pid:
-        previous_front = _front_application_info()
-        _, bundle = _find_wechat_process()
-        _activate(pid, bundle, timeout)
-        activated = True
-    try:
+        raise WechatautoError(
+            "目标会话「%s」不在可见会话列表；后台模式不会切换桌面，"
+            "请先手动打开该会话或将其置顶后重试" % display_name)
+    state = _main_state(app)
+    if state["chat"] == display_name:
+        return
+    total = max(1.0, timeout)
+    deadline = time.monotonic() + total
+    attempts = 2 if total >= 1.5 else 1
+    matches: List[Tuple[str, float, float]] = []
+    for attempt in range(attempts):
+        if attempt:
+            _cancel_search(app, pid)
+            time.sleep(0.25)
+        center = _search_field_center(app)
+        if not center:
+            raise WechatautoError("微信主窗口里没有找到会话搜索框")
+        _click_point(center[0], center[1], pid)
+        focus_deadline = min(deadline, time.monotonic() + 1.0)
+        focused = False
+        while time.monotonic() < focus_deadline:
+            info = _focused_textarea(app)
+            if info is not None and info[0] != "chat_input_field":
+                focused = True
+                break
+            time.sleep(0.05)
+        if not focused:
+            continue
+        _clear_search_field(app)
+        time.sleep(0.05)
+        _type_text(pid, display_name)
+        poll_deadline = min(deadline, time.monotonic() + max(1.0, total / 2.0))
+        while time.monotonic() < poll_deadline:
+            matches = _search_matches(app, display_name)
+            if matches:
+                break
+            time.sleep(0.1)
+        if matches:
+            break
+    if not matches:
+        _cancel_search(app, pid)
+        raise WechatautoError("未在微信搜索结果中找到会话「%s」" % display_name)
+    if len(matches) != 1:
+        _cancel_search(app, pid)
+        raise WechatautoError(
+            "搜索结果不唯一（%d 项），请先处理重名后再发送" % len(matches))
+    _click_point(matches[0][1], matches[0][2], pid)
+
+    deadline = time.monotonic() + max(0.5, timeout)
+    while time.monotonic() < deadline:
         state = _main_state(app)
         if state["chat"] == display_name:
             return
-        total = max(1.0, timeout)
-        deadline = time.monotonic() + total
-        attempts = 2 if total >= 1.5 else 1
-        matches: List[Tuple[str, float, float]] = []
-        for attempt in range(attempts):
-            if attempt:
-                _cancel_search(app, pid)
-                time.sleep(0.25)
-            center = _search_field_center(app)
-            if not center:
-                raise WechatautoError("微信主窗口里没有找到会话搜索框")
-            _click_point(center[0], center[1], pid)
-            focus_deadline = min(deadline, time.monotonic() + 1.0)
-            focused = False
-            while time.monotonic() < focus_deadline:
-                info = _focused_textarea(app)
-                if info is not None and info[0] != "chat_input_field":
-                    focused = True
-                    break
-                time.sleep(0.05)
-            if not focused:
-                continue
-            _clear_search_field(app)
-            time.sleep(0.05)
-            _type_text(pid, display_name)
-            poll_deadline = min(deadline, time.monotonic() + max(1.0, total / 2.0))
-            while time.monotonic() < poll_deadline:
-                matches = _search_matches(app, display_name)
-                if matches:
-                    break
-                time.sleep(0.1)
-            if matches:
-                break
-        if not matches:
-            _cancel_search(app, pid)
-            raise WechatautoError("未在微信搜索结果中找到会话「%s」" % display_name)
-        if len(matches) != 1:
-            _cancel_search(app, pid)
-            raise WechatautoError(
-                "搜索结果不唯一（%d 项），请先处理重名后再发送" % len(matches))
-        _click_point(matches[0][1], matches[0][2], pid)
-
-        deadline = time.monotonic() + max(0.5, timeout)
-        while time.monotonic() < deadline:
-            state = _main_state(app)
-            if state["chat"] == display_name:
-                return
-            time.sleep(0.1)
-        raise WechatautoError("打开会话「%s」后未能确认当前会话" % display_name)
-    finally:
-        if activated:
-            _restore_front_if_wechat(previous_front, pid, timeout)
+        time.sleep(0.1)
+    raise WechatautoError("打开会话「%s」后未能确认当前会话" % display_name)
 
 
 def _open_chat(app, pid: int, display_name: str, timeout: float) -> None:
@@ -1043,6 +1332,20 @@ def _open_chat(app, pid: int, display_name: str, timeout: float) -> None:
             if _main_state(app)["chat"] == display_name:
                 return
             time.sleep(0.05)
+    center, net, list_center = _scroll_to_find_session(
+        app, pid, display_name, timeout)
+    if center:
+        _click_point(center[0], center[1], pid)
+        deadline = time.monotonic() + min(1.0, max(0.3, timeout))
+        opened = False
+        while time.monotonic() < deadline:
+            if _main_state(app)["chat"] == display_name:
+                opened = True
+                break
+            time.sleep(0.05)
+        _restore_session_scroll(pid, list_center, net)
+        if opened:
+            return
     _open_chat_via_search(app, pid, display_name, timeout)
 
 
@@ -1058,14 +1361,8 @@ def _wait_main_window(app, timeout: float) -> bool:
 
 
 def _ensure_main_window(app, pid: int, app_path: str, timeout: float) -> bool:
-    """后台模式优先：窗口已存在时不激活微信，仅窗口缺失时打开。"""
-    if _wait_main_window(app, min(max(0.15, timeout * 0.1), 0.5)):
-        return True
-    try:
-        _activate(pid, app_path, timeout)
-    except WechatautoError:
-        return False
-    return _wait_main_window(app, timeout)
+    """后台模式：只检查窗口，不自动激活微信或切换用户桌面。"""
+    return _wait_main_window(app, min(max(0.15, timeout * 0.1), 0.5))
 
 
 class _AxApp:
@@ -1246,7 +1543,7 @@ def _click_main_send(app, pid: int) -> None:
 
 def _find_preview_send(app, file_name: str):
     """查找带文件名的发送确认窗口/表单上的发送按钮。"""
-    windows = _get_array(app, "AXWindows")
+    windows = _application_windows(app)
     try:
         for win in windows:
             els = _all_elements(win)
@@ -1274,6 +1571,133 @@ def _find_preview_send(app, file_name: str):
         _release_all(windows)
 
 
+_PATH_COMPONENT_ALIASES = {
+    "System": ("System", "系统"),
+    "Applications": ("Applications", "应用程序"),
+    "Users": ("Users", "用户"),
+    "Library": ("Library", "资源库"),
+    "Desktop": ("Desktop", "桌面"),
+    "Documents": ("Documents", "文稿"),
+    "Downloads": ("Downloads", "下载"),
+    "Pictures": ("Pictures", "图片"),
+    "Music": ("Music", "音乐"),
+    "Movies": ("Movies", "影片"),
+    "Public": ("Public", "公共"),
+}
+
+
+def _path_component_names(part: str, is_file: bool) -> Tuple[str, ...]:
+    names = [part]
+    names.extend(_PATH_COMPONENT_ALIASES.get(part, ()))
+    if is_file:
+        stem, ext = os.path.splitext(part)
+        if ext and stem and stem not in names:
+            names.append(stem)
+    result = []
+    for name in names:
+        if name and name not in result:
+            result.append(name)
+    return tuple(result)
+
+
+def _find_browser_item(browser, names: Tuple[str, ...]):
+    """在 NSOpenPanel 的 ColumnView 中查找路径组件，返回 (element, center)。"""
+    els = _all_elements(browser, skip_subtrees=())
+    try:
+        best = None
+        best_x = -1.0e18
+        for el in els:
+            if _get_str(el, "AXRole") not in ("AXTextField", "AXStaticText"):
+                continue
+            value = _get_str(el, "AXValue") or _get_str(el, "AXTitle")
+            if value not in names:
+                continue
+            center = _element_center(el)
+            if center and center[0] > best_x:
+                best = (el, center)
+                best_x = center[0]
+        if not best:
+            return None
+        _CF.CFRetain(best[0])
+        return best[0], best[1]
+    finally:
+        _release_all(els)
+
+
+def _choose_path_in_open_panel(app, pid: int, path: str,
+                               timeout: float) -> None:
+    """后台模式：用 ColumnView 的目录层级选择文件，不依赖前台焦点。"""
+    parts = [part for part in os.path.abspath(path).split(os.sep) if part]
+    if not parts:
+        raise WechatautoError("文件路径无效：%s" % path)
+    deadline = time.monotonic() + max(2.0, timeout * 2.0)
+    for index, part in enumerate(parts):
+        is_file = index == len(parts) - 1
+        names = _path_component_names(part, is_file)
+        item = None
+        center = None
+        while time.monotonic() < deadline:
+            panel = _find_identifier(app, "open-panel")
+            if not panel:
+                raise WechatautoError("文件选择框已关闭")
+            try:
+                browser = _find_identifier(panel, "ColumnView")
+                if not browser:
+                    continue
+                try:
+                    found = _find_browser_item(browser, names)
+                finally:
+                    _release(browser)
+            finally:
+                _release(panel)
+            if found:
+                item, center = found
+                break
+            time.sleep(0.1)
+        if not item or not center:
+            raise WechatautoError("文件选择框中未找到路径组件：%s" % part)
+        try:
+            _perform_action(item, "AXScrollToVisible")
+            time.sleep(0.15)
+            panel = _find_identifier(app, "open-panel")
+            if not panel:
+                raise WechatautoError("文件选择框已关闭")
+            try:
+                panel_pos = _get_point(panel, "AXPosition")
+                panel_size = _get_point(panel, "AXSize")
+            finally:
+                _release(panel)
+            center = _element_center(item)
+            if (not center or not panel_pos or not panel_size
+                    or not (panel_pos[0] <= center[0] <= panel_pos[0] + panel_size[0]
+                            and panel_pos[1] <= center[1] <= panel_pos[1] + panel_size[1])):
+                raise WechatautoError("无法在文件选择框中显示：%s" % part)
+            _click_point(center[0], center[1], pid)
+            time.sleep(0.3 if not is_file else 0.2)
+        finally:
+            _release(item)
+    ok = None
+    while time.monotonic() < deadline:
+        ok = _find_identifier(app, "OKButton")
+        if ok:
+            break
+        time.sleep(0.1)
+    if not ok:
+        raise WechatautoError("没有找到文件选择框的「打开」按钮")
+    try:
+        if not _perform_action(ok):
+            center = _element_center(ok)
+            if center:
+                _click_point(center[0], center[1], pid)
+    finally:
+        _release(ok)
+    loop_deadline = time.monotonic() + max(1.0, timeout)
+    while _has_identifier(app, "open-panel"):
+        if time.monotonic() >= loop_deadline:
+            raise WechatautoError("微信文件选择框未关闭")
+        time.sleep(0.1)
+
+
 def _select_file_with_picker(app, pid: int, path: str, file_name: str,
                              timeout: float) -> None:
     if _has_identifier(app, "open-panel") or _has_identifier(app, "GoToWindow"):
@@ -1296,6 +1720,10 @@ def _select_file_with_picker(app, pid: int, path: str, file_name: str,
     if not panel:
         raise WechatautoError("微信没有打开文件选择框")
     _release(panel)
+
+    if _frontmost_pid() != pid:
+        _choose_path_in_open_panel(app, pid, path, timeout)
+        return
 
     _press_key_hid(pid, 5, _CMD_MASK | _SHIFT_MASK)  # Cmd+Shift+G
     field = None
@@ -1515,8 +1943,6 @@ class WeChatSender:
                     }
                 if _has_identifier(app, "open-panel") or _has_identifier(app, "GoToWindow"):
                     raise WechatautoError("微信已有打开的文件选择框，请先关闭后再发送")
-                if _frontmost_pid() != pid:
-                    _activate(pid, app_path, self.timeout)
                 picker_started = True
                 _select_file_with_picker(app, pid, full, name, self.timeout)
                 mode = _submit_selected_file(app, pid, display, name, self.timeout)
