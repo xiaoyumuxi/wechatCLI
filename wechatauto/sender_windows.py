@@ -151,6 +151,7 @@ class WeChatSender:
             }
         if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
             raise WechatautoError("另一个界面发送操作正在进行")
+        gui = None
         try:
             gui = self._gui()
             resp = gui.send_msg(text, display, verify=False)
@@ -161,6 +162,11 @@ class WeChatSender:
                 "previous_chat": None, "restored_previous": True,
             }
         finally:
+            if gui is not None:
+                try:
+                    gui.release_foreground()
+                except Exception:
+                    pass
             _SEND_LOCK.release()
 
     def send_file(self, chat: str, path: str, dry_run: bool = False) -> Dict[str, object]:
@@ -186,6 +192,7 @@ class WeChatSender:
             }
         if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
             raise WechatautoError("另一个界面发送操作正在进行")
+        gui = None
         try:
             gui = self._gui()
             fn = gui.send_image if image_only else gui.send_file
@@ -196,6 +203,11 @@ class WeChatSender:
                 "previous_chat": None, "restored_previous": True,
             }
         finally:
+            if gui is not None:
+                try:
+                    gui.release_foreground()
+                except Exception:
+                    pass
             _SEND_LOCK.release()
 
     def send_voice(self, chat: str, duration: float = 3.0,
