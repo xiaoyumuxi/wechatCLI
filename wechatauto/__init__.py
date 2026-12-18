@@ -1,9 +1,10 @@
-"""wechatauto —— macOS 微信 4.x 本地数据读取库。
+"""wechatauto —— 微信 4.x 本地数据读取与界面发送库（macOS / Windows）。
 
 读路径：SQLCipher 数据库解密、消息/会话/联系人、媒体本地解密、朋友圈读取、
-Listener 监听、macOS 密钥提取（``wechatauto.macos_keys``）。
-可选发送：``WeChatSender`` 通过系统 Accessibility 接口操作已登录的微信窗口
-发送文本/附件/图片/语音并发表朋友圈，默认不会触发。
+Listener 监听；macOS 用 ``wechatauto.macos_keys`` 提取密钥，Windows 从
+Weixin.exe 进程内存只读扫描密钥。
+可选发送：``WeChatSender`` 操作已登录的微信窗口发送文本/附件/图片/语音；
+macOS 额外支持发表朋友圈，默认不会触发。
 """
 
 from __future__ import annotations

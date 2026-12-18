@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """本地消息全文搜索索引（SQLite FTS5 trigram，只读微信数据）。
 
-索引文件默认位于 ``~/Library/Application Support/wechatauto-macos/index.db``
-（目录 0700、文件 0600），可用环境变量 ``WECHATAUTO_INDEX_PATH`` 覆盖。
+索引文件默认位于平台应用数据目录下的 ``index.db``（macOS 为
+``~/Library/Application Support/wechatauto-macos/index.db``，Windows 为
+``%LOCALAPPDATA%\\wechatauto-macos\\index.db``），可用环境变量
+``WECHATAUTO_INDEX_PATH`` 覆盖。
 只读取微信数据库（通过公开的 ``WeChatDB`` API），绝不写入微信数据目录。
 
 搜索策略：

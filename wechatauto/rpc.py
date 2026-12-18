@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""JSON-RPC 2.0 stdio sidecar（供 macOS 只读客户端使用）。
+"""JSON-RPC 2.0 stdio sidecar（macOS / Windows 客户端使用）。
 
 协议：stdin/stdout 上按行分隔的 JSON-RPC 2.0（UTF-8）。
 - stdout 只写 JSON-RPC 行（响应与 ``event`` 通知），日志/警告一律去 stderr。

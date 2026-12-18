@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""macOS 微信 4.x 本地库读取命令行入口：``python -m wechatauto <子命令>``。
+"""微信 4.x 本地库读取与界面发送命令行入口：``python -m wechatauto <子命令>``。
 
 读能力：会话、消息、导出、本机图片解密、监听、朋友圈缓存、体检。
-可选发送：``send`` 通过 macOS Accessibility 接口操作已登录微信窗口发送文本
-（需要给终端授予辅助功能权限），其余命令不驱动微信界面。
+可选发送：``send`` 通过平台界面驱动操作已登录微信窗口发送文本/附件/图片；
+macOS 使用后台 Accessibility，Windows 复用旧版坐标/OCR/UIA 前台驱动。
 """
 import argparse
 import io
@@ -476,22 +476,25 @@ def cmd_chatlab(args):
         return 0
 
     if args.action == "schedule":
-        if args.uninstall:
-            chatlab.uninstall_schedule()
-            print("已卸载每日同步任务 %s" % chatlab.LAUNCH_LABEL)
-            return 0
-        hour, minute = _parse_hhmm(args.time)
-        if args.install:
-            path = chatlab.install_schedule(
+        try:
+            if args.uninstall:
+                chatlab.uninstall_schedule()
+                print("已卸载每日同步任务 %s" % chatlab.LAUNCH_LABEL)
+                return 0
+            hour, minute = _parse_hhmm(args.time)
+            if args.install:
+                path = chatlab.install_schedule(
+                    hour=hour, minute=minute, python=args.python)
+                print("已安装每日 %02d:%02d 同步任务 → %s"
+                      % (hour, minute, path))
+                return 0
+            import plistlib
+            payload = chatlab.schedule_plist(
                 hour=hour, minute=minute, python=args.python)
-            print("已安装每日 %02d:%02d 同步任务 → %s"
-                  % (hour, minute, path))
+            print(plistlib.dumps(payload).decode("utf-8"))
             return 0
-        import plistlib
-        payload = chatlab.schedule_plist(
-            hour=hour, minute=minute, python=args.python)
-        print(plistlib.dumps(payload).decode("utf-8"))
-        return 0
+        except chatlab.ChatLabError as exc:
+            return _die(str(exc))
 
     # sync（默认）：首次自动全量导入，已有游标的会话只推新增消息
     if not cfg["token"]:
@@ -650,7 +653,7 @@ def build_parser():
     s.add_argument("action", nargs="?", default="sync",
                    choices=["sync", "status", "schedule"],
                    help="sync=首次全量+增量（默认）；status=查看状态；"
-                        "schedule=每日 LaunchAgent")
+                        "schedule=每日定时任务（macOS LaunchAgent）")
     s.add_argument("--account",
                    help="指定微信账号目录名（默认自动选最近活跃账号）")
     s.add_argument("--chat", help="只同步某个会话（名字/备注/wxid/群号）")

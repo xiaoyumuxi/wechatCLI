@@ -1137,6 +1137,8 @@ def _write_runner(python: str, repo_root: str) -> str:
 def schedule_plist(hour: int = 5, minute: int = 0,
                    python: Optional[str] = None,
                    repo_root: Optional[str] = None) -> dict:
+    if sys.platform != "darwin":
+        raise ChatLabError("ChatLab 每日定时任务目前仅支持 macOS LaunchAgent；Windows 可手动运行 chatlab sync")
     python = python or sys.executable
     repo_root = repo_root or os.path.dirname(os.path.dirname(
         os.path.abspath(__file__)))
@@ -1176,6 +1178,8 @@ def schedule_plist(hour: int = 5, minute: int = 0,
 
 def install_schedule(hour: int = 5, minute: int = 0,
                      python: Optional[str] = None) -> str:
+    if sys.platform != "darwin":
+        raise ChatLabError("ChatLab 每日定时任务目前仅支持 macOS LaunchAgent；Windows 可手动运行 chatlab sync")
     if not (0 <= int(hour) <= 23 and 0 <= int(minute) <= 59):
         raise ValueError("时间必须是 HH:MM（00:00–23:59）")
     python = python or sys.executable
@@ -1207,6 +1211,8 @@ def install_schedule(hour: int = 5, minute: int = 0,
 
 
 def uninstall_schedule() -> None:
+    if sys.platform != "darwin":
+        raise ChatLabError("ChatLab 每日定时任务目前仅支持 macOS LaunchAgent")
     uid = os.getuid()
     subprocess.run(["launchctl", "bootout",
                     "gui/%d/%s" % (uid, LAUNCH_LABEL)],

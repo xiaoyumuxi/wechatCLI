@@ -1,17 +1,20 @@
-# wechatauto-replica（macOS）
+# wechatauto-replica（macOS / Windows）
 
-macOS 微信 4.x 本地数据读取与发送工具（CLI + Python 库）：SQLCipher 数据库解密、会话/消息/联系人/群成员读取、文本导出、本地图片/语音/文件解密、朋友圈读取与发表、新消息监听、ChatLab 同步、macOS 专用的数据库密钥提取，以及通过微信界面发送文本/附件/图片/语音。
+微信 4.x 本地数据读取与发送工具（CLI + Python 库）：SQLCipher 数据库解密、会话/消息/联系人/群成员读取、文本导出、本地图片/语音/文件解密、朋友圈读取、新消息监听、ChatLab 同步，以及通过微信界面发送文本/附件/图片/语音。macOS 还支持发表朋友圈与回环虚拟麦克风语音条。
 
-> 仅支持 **macOS**（密钥提取工具要求 Apple Silicon arm64）。读取路径只读，不修改微信数据；可选的 `send*` / `post-moment` 命令与 `WeChatSender` 通过 macOS Accessibility 接口操作已登录微信窗口（默认不会触发）。发送默认使用进程定向事件驱动界面并读取其他桌面的微信窗口，不移动系统鼠标、不切换用户当前桌面。发送本地音频为语音条优先使用回环虚拟声卡，找不到时默认回退为文件附件。
+读取路径只读，不修改微信数据；可选的 `send*` / `post-moment` 命令与 `WeChatSender` 默认不会触发。
+
+- **macOS**：通过 Accessibility / SkyLight 进程定向事件在后台操作微信窗口，不移动系统鼠标、不切换当前桌面；数据库密钥由 `macos_keys`（Apple Silicon arm64 + LLDB）提取；支持朋友圈发表与语音条（BlackHole/Soundflower/Loopback/VB-Cable，缺失时回退附件）。
+- **Windows**：数据库密钥从 `Weixin.exe` 进程内存只读扫描 Config.Cipher，纯 `.db` 读取和媒体解密不触发界面；界面发送复用旧版坐标/OCR/UIA 驱动，**会激活微信窗口并使用键鼠/剪贴板**。`send-voice <会话> <音频文件>` 目前默认回退为普通文件附件，`post-moment` 暂不支持；ChatLab 定时任务（LaunchAgent）仅 macOS 支持，Windows 可手动 `chatlab sync`。
 
 ## 环境要求
 
-- macOS，微信 4.x 已登录（读取时建议保持微信运行）
+- macOS 或 Windows x64，微信 4.x 已登录（读取时建议保持微信运行；Windows 进程内存扫描需与微信同一用户会话）
 - Python 3.9+
-- 给运行 Python 的终端授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）
-- 使用 `send*`、`post-moment` / `WeChatSender` 时，还需给终端授予 **辅助功能权限**（系统设置 → 隐私与安全性 → 辅助功能）
-- 音频文件发送为语音条（`send-voice <会话> <音频文件>`）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `WECHATAUTO_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）
-- 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）
+- **macOS**：给运行 Python 的终端授予 **完全磁盘访问权限**（系统设置 → 隐私与安全性 → 完全磁盘访问权限）；使用 `send*`、`post-moment` / `WeChatSender` 时还需授予 **辅助功能权限**
+- **Windows**：安装依赖后直接运行；发送依赖包内坐标/OCR/UIA 依赖（`pywin32`、`psutil`、`pyperclip`、`uiautomation`、`pypinyin`、WinRT OCR 等，已按平台标记写入 `pyproject.toml`），需要微信主窗口可见且桌面已解锁
+- 音频文件发送为语音条（`send-voice <会话> <音频文件>`，macOS）：本机有回环虚拟声卡时效果最好，支持 BlackHole / Soundflower / Loopback Audio / VB-Cable 等，也可用 `WECHATAUTO_VOICE_DEVICE=<声卡名>` 指定；发送期间会临时切换系统默认输入并在结束后恢复，不需要 root。**没有任何回环声卡或 ffmpeg 时，默认回退为普通文件附件**（`--no-fallback` 可禁止回退）；Windows 当前默认回退为附件
+- macOS 密钥提取需要 Xcode Command Line Tools（`/usr/bin/lldb` 与 `/usr/bin/python3`）；Windows 无需退出微信
 
 ## 安装
 
@@ -20,11 +23,19 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -e .
 ```
 
-安装后可以直接使用 `.venv/bin/wechatauto`，或使用 `.venv/bin/python -m wechatauto`（下文统一用后者）。
+安装后可以直接使用 `.venv/bin/wechatauto`，或使用 `.venv/bin/python -m wechatauto`（下文统一用后者）。Windows 下命令相同，把 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。
 
 ## 首次使用：提取数据库密钥
 
-微信 4.x 的每个库用独立 AES-256 密钥加密（由账号主口令 + 库文件 salt 经 PBKDF2-SHA512 256000 轮派生）。macOS 官方微信带 Hardened Runtime，普通进程读不到内存，因此用「临时副本 + LLDB」提取：
+微信 4.x 的每个库用独立 AES-256 密钥加密（由账号主口令 + 库文件 salt 经 PBKDF2-SHA512 256000 轮派生）。
+
+- **Windows**：保持微信已登录（无需退出），`WeChatDB` 会从 `Weixin.exe` 进程内存只读扫描 `com.Tencent.WCDB.Config.Cipher` 提取各库密钥；密钥缓存用当前用户 DPAPI 加密，保存到 `%LOCALAPPDATA%\wechatauto_keys\<account>.json`。跨版本或进程异常时运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m wechatauto doctor
+```
+
+- **macOS**：官方微信带 Hardened Runtime，普通进程读不到内存，因此用「临时副本 + LLDB」提取：
 
 ```bash
 # 1. 正常退出微信（Cmd+Q）
@@ -91,9 +102,9 @@ python -m wechatauto [-h] [--version] 子命令 ...
 .venv/bin/python -m wechatauto send <chat> <text> [--dry-run] [--json]
 ```
 
-- `--dry-run`：只打开会话、校验输入框，不点击发送。
-- 需要辅助功能权限；默认后台定向操作微信，不移动鼠标、不切换当前桌面/前台应用；发送成功后尝试切回原会话。
-- 目标会话在左侧当前可见会话列表时直接点开；不在可见范围时会后台滚动会话列表查找。后台无法定位且微信不在前台时会报错，不会自动切换桌面。
+- `--dry-run`：只校验目标、输入与附件，不发送。
+- **macOS**：需要辅助功能权限；默认后台定向操作微信，不移动鼠标、不切换当前桌面/前台应用；发送成功后尝试切回原会话。目标会话在左侧当前可见会话列表时直接点开；不在可见范围时会后台滚动会话列表查找。后台无法定位且微信不在前台时会报错，不会自动切换桌面。
+- **Windows**：会激活可见的微信主窗口并使用键鼠/剪贴板完成 UI 自动化；未打开微信主窗口会报错。`send-file` / `send-image` 通过剪贴板粘贴路线，目标会话输入框不能有草稿。
 
 ### send-file — 发送本地附件
 
@@ -269,22 +280,27 @@ WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈
 
 ## 数据与缓存位置
 
-- 微信数据：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<account>/db_storage`
-- 稳定密钥：`~/Library/Application Support/wechatauto_keys/<account>.json`（`0600`，明文 JSON，请勿提交或外传）
-- 解密工作缓存：`$TMPDIR/wechatauto_db/<account>/`（自动重建）
+- 微信数据：
+  - macOS：`~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/<account>/db_storage`
+  - Windows：`%USERPROFILE%\xwechat_files\<account>\db_storage`（也可由微信配置/注册表指向）
+- 稳定密钥：
+  - macOS：`~/Library/Application Support/wechatauto_keys/<account>.json`（`0600`，明文 JSON，请勿提交或外传）
+  - Windows：`%LOCALAPPDATA%\wechatauto_keys\<account>.json`（DPAPI 当前用户加密）
+- 解密工作缓存：`$TMPDIR/wechatauto_db/<account>/`（Windows 为 `%TEMP%\wechatauto_db\<account>\`，自动重建）
 - 图片密钥缓存：`$TMPDIR/wechatauto_db/<account>/image_keys.json`
 - 运行日志：`wechatauto_logs/`（已加入 `.gitignore`）
 
 ## 限制
 
-- 仅支持 macOS；`macos_keys` 仅支持 Apple Silicon（arm64）原生运行。
+- **macOS**：`macos_keys` 仅支持 Apple Silicon（arm64）原生运行。
+- **Windows**：读取路径依赖与微信同用户会话的只读进程内存扫描；界面发送为旧版坐标/OCR/UIA 驱动，会抢占焦点/使用键鼠和剪贴板。`send-voice` 音频文件目前回退为文件附件，`post-moment` 暂不支持，ChatLab 定时任务仅 macOS 支持。
 - 读取路径只读：不改备注、不操作朋友圈点赞/评论、不下载原图。
-- 发送会驱动本机微信界面，需要「辅助功能」权限；默认通过 SkyLight 进程定向事件操作，鼠标光标不会移动，也不会主动切换桌面或抢占前台应用。其他桌面的微信窗口通过 AX 远程 token 读取；后台滚动会话列表仍找不到目标且微信不在前台时会直接报错，避免切走用户桌面。
+- macOS 发送需要「辅助功能」权限；默认通过 SkyLight 进程定向事件操作，鼠标光标不会移动，也不会主动切换桌面或抢占前台应用。其他桌面的微信窗口通过 AX 远程 token 读取；后台滚动会话列表仍找不到目标且微信不在前台时会直接报错，避免切走用户桌面。
 - 按显示名定位会话且要求结果唯一，重名会话需先改备注/昵称；目标会话输入框必须为空。
-- 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `WECHATAUTO_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`，不支持超过 60 秒。
+- macOS 支持发送文本、本地附件、图片、麦克风录制语音（1–60 秒）和本地音频文件语音条（1–60 秒，ffmpeg 可解码格式）。音频文件语音条依赖回环虚拟声卡（BlackHole/Soundflower/Loopback/VB-Cable 或 `WECHATAUTO_VOICE_DEVICE`）；没有可用声卡/ffmpeg 时默认回退为普通文件附件（不是语音条），可用 `--no-fallback` / `fallback=false` 禁止回退。`.silk` 需自备 `silkdec`；Windows 包内自带 `wechatauto/bin/silkdec.exe`，不支持超过 60 秒。
 - 朋友圈发表支持纯文字或文字 + 1–9 张图片（jpg/jpeg/png/gif/webp/bmp/heic/heif/tif/tiff），正文最多 8192 个 UTF-16 字符；通过「发现 → 朋友圈」界面发表，并读取本地 `sns.db` 确认新动态。已有朋友圈草稿或未关闭的选择框时会拒绝操作。
-- 语音转 WAV 需要自备 `silkdec`：设置 `WECHATAUTO_SILKDEC=/path/to/silkdec` 或放到 `PATH`；找不到时保留 `.silk` 原文件。
-- 微信大版本更新可能改变数据库/界面结构；密钥提取依赖 `CCKeyDerivationPBKDF` 与当前登录流程，若失败请先运行 `doctor` 查看状态。
+- 语音转 WAV 需要 `silkdec`（Windows 包内已附带）：设置 `WECHATAUTO_SILKDEC=/path/to/silkdec` 或放到 `PATH`；找不到时保留 `.silk` 原文件。
+- 微信大版本更新可能改变数据库/界面结构；macOS 密钥提取依赖 `CCKeyDerivationPBKDF`，Windows 内存扫描锚点也可能随版本变化；若失败请先运行 `doctor` 查看状态。
 
 ## 测试
 
@@ -297,4 +313,4 @@ WeChatSender(db).post_moment("图文", images=["/tmp/a.png"])        # 朋友圈
 
 ## 致谢与许可
 
-本项目为 macOS 本地整理版；数据库解密与媒体格式研究来自上游开源项目（Apache-2.0）。许可证：Apache-2.0（见 `LICENSE`）。
+本项目为 macOS / Windows 本地整理版；数据库解密、Windows GUI 驱动与媒体格式研究来自上游开源项目（Apache-2.0）。许可证：Apache-2.0（见 `LICENSE`）。
