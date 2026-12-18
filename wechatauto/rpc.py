@@ -50,7 +50,7 @@ TYPE_ALIASES = {
 _MISS = object()
 _SLOW_METHODS = frozenset({
     "media.fetch", "media.status", "export.run", "keys.extract",
-    "search.rebuild", "moments.page", "moments.interactions",
+    "search.rebuild", "moments.page", "moments.interactions", "moments.post",
     "message.send", "message.send_file", "message.send_image",
     "message.send_voice",
 })
@@ -475,6 +475,7 @@ class RpcServer:
         "media.fetch": "_m_media_fetch",
         "moments.page": "_m_moments_page",
         "moments.interactions": "_m_moments_interactions",
+        "moments.post": "_m_moments_post",
         "search.query": "_m_search_query",
         "search.status": "_m_search_status",
         "search.rebuild": "_m_search_rebuild",
@@ -1031,6 +1032,28 @@ class RpcServer:
             "next_offset": (offset + limit) if has_more else None,
             "mine": mine,
         }
+
+    def _m_moments_post(self, params: dict) -> dict:
+        text = params.get("text", "")
+        if text is None:
+            text = ""
+        if not isinstance(text, str):
+            raise RpcError(-32602, "参数 text 必须是字符串")
+        images = params.get("images", [])
+        if images is None:
+            images = []
+        if not isinstance(images, list) or not all(isinstance(p, str) for p in images):
+            raise RpcError(-32602, "参数 images 必须是图片路径数组")
+        timeout = _float_param(params, "timeout", 5.0, 1.0, 60.0)
+        db = self._get_db()
+        from wechatauto.sender import WeChatSender
+        try:
+            return WeChatSender(db, timeout=timeout).post_moment(
+                text, images=images, dry_run=bool(params.get("dry_run")))
+        except RpcError:
+            raise
+        except Exception as exc:
+            raise RpcError(-32000, "发送失败: %s" % exc)
 
     def _m_moments_interactions(self, params: dict) -> dict:
         limit = _int_param(params, "limit", 50, 1, 200)
