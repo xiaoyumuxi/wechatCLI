@@ -1312,6 +1312,24 @@ class WeChatSender:
         finally:
             _SEND_LOCK.release()
 
+    def post_moment(self, text: str = "", images=None,
+                    dry_run: bool = False) -> Dict[str, object]:
+        """发表一条微信朋友圈（纯文字或文字 + 1–9 张图片）。
+
+        通过「发现 → 朋友圈」的发表入口操作微信界面；返回值含确认到的
+        ``moment_id`` / ``create_time``。``dry_run=True`` 只校验参数并检查
+        朋友圈发表入口，不打开编辑窗口、不发布。
+        """
+        from .moments_ui import post_moment
+        if not _SEND_LOCK.acquire(timeout=max(1.0, self.timeout * 2)):
+            raise WechatautoError("另一个界面发送操作正在进行")
+        try:
+            return post_moment(
+                self._db(), text, images=images, dry_run=bool(dry_run),
+                timeout=self.timeout, app_path=self.app_path)
+        finally:
+            _SEND_LOCK.release()
+
     def _send_voice_file_locked(self, username: str, display: str, audio: dict,
                                 blackhole: dict, output_index: int,
                                 dry_run: bool) -> Dict[str, object]:

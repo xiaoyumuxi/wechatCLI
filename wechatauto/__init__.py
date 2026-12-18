@@ -3,7 +3,7 @@
 读路径：SQLCipher 数据库解密、消息/会话/联系人、媒体本地解密、朋友圈读取、
 Listener 监听、macOS 密钥提取（``wechatauto.macos_keys``）。
 可选发送：``WeChatSender`` 通过系统 Accessibility 接口操作已登录的微信窗口
-发送文本，默认不会触发。
+发送文本/附件/图片/语音并发表朋友圈，默认不会触发。
 """
 
 from __future__ import annotations
