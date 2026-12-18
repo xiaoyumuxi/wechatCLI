@@ -5,12 +5,13 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from wechatauto import sender  # noqa: E402
+from wechatauto import sender, voice_route  # noqa: E402
 from wechatauto.exceptions import WechatautoError  # noqa: E402
 
 
@@ -103,6 +104,48 @@ class TestSearchMatchingAndChunks(unittest.TestCase):
         self.assertEqual("".join(chunks), text)
         for chunk in chunks:
             self.assertLessEqual(len(chunk.encode("utf-16-le")) // 2, 20)
+
+
+class TestVoiceFileFallback(unittest.TestCase):
+    def _sender(self):
+        class _FallbackSender(sender.WeChatSender):
+            def __init__(self):
+                super().__init__(db=_FakeDB())
+                self.calls = []
+
+            def send_file(self, chat, path, dry_run=False):
+                self.calls.append((chat, path, dry_run))
+                return {
+                    "kind": "file", "sent": not dry_run, "dry_run": dry_run,
+                    "username": "filehelper", "display_name": "文件传输助手",
+                    "file_name": os.path.basename(path),
+                }
+
+        return _FallbackSender()
+
+    def test_missing_route_falls_back_to_attachment(self):
+        s = self._sender()
+        with mock.patch(
+            "wechatauto.voice_route.find_loopback_device",
+            side_effect=voice_route.VoiceRouteUnavailable("未安装虚拟声卡"),
+        ):
+            result = s.send_voice_file(
+                "filehelper", "/tmp/voice.wav", dry_run=True)
+        self.assertEqual(result["fallback"], "attachment")
+        self.assertEqual(result["requested_kind"], "voice")
+        self.assertEqual(result["fallback_reason"], "未安装虚拟声卡")
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(s.calls, [("filehelper", "/tmp/voice.wav", True)])
+
+    def test_missing_route_with_fallback_disabled_raises(self):
+        s = self._sender()
+        with mock.patch(
+            "wechatauto.voice_route.find_loopback_device",
+            side_effect=voice_route.VoiceRouteUnavailable("未安装虚拟声卡"),
+        ):
+            with self.assertRaises(voice_route.VoiceRouteUnavailable):
+                s.send_voice_file(
+                    "filehelper", "/tmp/voice.wav", fallback=False)
 
 
 class TestAttachmentAndVoiceValidation(unittest.TestCase):
