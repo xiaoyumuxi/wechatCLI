@@ -820,8 +820,12 @@ class RpcServer:
                 path = params.get("path")
                 if not isinstance(path, str) or not path.strip():
                     raise RpcError(-32602, "缺少参数: path")
+                fallback = params.get("fallback", True)
+                if not isinstance(fallback, bool):
+                    raise RpcError(-32602, "参数 fallback 必须是布尔值")
                 return sender.send_voice_file(
-                    chat.strip(), path, dry_run=bool(params.get("dry_run")))
+                    chat.strip(), path, dry_run=bool(params.get("dry_run")),
+                    fallback=fallback)
             duration = _float_param(params, "duration", 3.0, 1.0, 60.0)
             return sender.send_voice(
                 chat.strip(), duration=duration,
