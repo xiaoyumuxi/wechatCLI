@@ -11,7 +11,7 @@ dist/
 
 # Runtime logs
 wxauto_logs/
-cairnly_logs/
+wechatcli_logs/
 @AutomationLog.txt
 *.log
 

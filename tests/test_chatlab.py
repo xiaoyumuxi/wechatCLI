@@ -13,7 +13,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from cairnly import chatlab  # noqa: E402
+from wechatcli import chatlab  # noqa: E402
 
 
 class TestClassify(unittest.TestCase):
@@ -418,7 +418,7 @@ class TestSchedule(unittest.TestCase):
                 5, 30, python="/x/python", repo_root="/repo")
         self.assertEqual(payload["Label"], chatlab.LAUNCH_LABEL)
         self.assertEqual(payload["ProgramArguments"],
-                         ["/x/python", "-m", "cairnly", "chatlab", "sync"])
+                         ["/x/python", "-m", "wechatcli", "chatlab", "sync"])
         self.assertEqual(payload["StartCalendarInterval"],
                          {"Hour": 5, "Minute": 30})
         self.assertFalse(payload["RunAtLoad"])

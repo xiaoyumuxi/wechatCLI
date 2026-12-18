@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from cairnly.media import MediaDownloader, V1_MAGIC, V2_MAGIC
+from wechatcli.media import MediaDownloader, V1_MAGIC, V2_MAGIC
 
 
 def encrypted_image(content, key, xor_key):
@@ -50,7 +50,7 @@ class ImageKeyProbeTests(unittest.TestCase):
         short = self.write("partial.dat", V2_MAGIC + b"x" * 12)
         target = self.target()
         files = [str(legacy), str(unknown), str(short), str(self.root / "gone.dat"), str(target)]
-        with patch("cairnly.media.glob.glob", return_value=files):
+        with patch("wechatcli.media.glob.glob", return_value=files):
             self.assertEqual(self.downloader._probe_ct(), target.read_bytes()[15:31])
 
     def test_explicit_probe_replaces_cached_sample(self):
@@ -61,13 +61,13 @@ class ImageKeyProbeTests(unittest.TestCase):
 
     def test_no_usable_v2_probe_returns_empty(self):
         unknown = self.write("unknown.dat", b"unsupported" * 8)
-        with patch("cairnly.media.glob.glob", return_value=[str(unknown)]):
+        with patch("wechatcli.media.glob.glob", return_value=[str(unknown)]):
             self.assertEqual(self.downloader._probe_ct(), b"")
 
     def test_download_validates_current_image_instead_of_an_unrelated_cache_file(self):
         unrelated = self.write("old.dat", b"unsupported" * 8)
         target = self.target()
-        with patch("cairnly.media.glob.glob", return_value=[str(unrelated)]), \
+        with patch("wechatcli.media.glob.glob", return_value=[str(unrelated)]), \
                 patch.object(self.downloader, "_scan_aes_key", side_effect=AssertionError("不应扫描已有正确密钥")):
             self.assertEqual(self.downloader.decrypt_image(str(target)), self.plain)
 

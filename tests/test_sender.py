@@ -11,8 +11,8 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from cairnly import moments_ui, sender, voice_route  # noqa: E402
-from cairnly.exceptions import CairnlyError  # noqa: E402
+from wechatcli import moments_ui, sender, voice_route  # noqa: E402
+from wechatcli.exceptions import WechatCLIError  # noqa: E402
 
 
 class _FakeDB:
@@ -60,7 +60,7 @@ class TestResolveTarget(unittest.TestCase):
             {"username": "wxid_1", "nick_name": "Same", "remark": ""},
             {"username": "wxid_2", "nick_name": "Same", "remark": ""},
         ])
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             sender.resolve_target(db2, "Same")
 
     def test_duplicate_display_name_rejected_even_with_username(self):
@@ -68,11 +68,11 @@ class TestResolveTarget(unittest.TestCase):
             {"username": "wxid_1", "nick_name": "Same", "remark": ""},
             {"username": "wxid_2", "nick_name": "Same", "remark": ""},
         ])
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             sender.resolve_target(db, "wxid_1")
 
     def test_unknown_target_rejected(self):
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             sender.resolve_target(_FakeDB(), "no-such-chat")
 
 
@@ -80,7 +80,7 @@ class TestValidateText(unittest.TestCase):
     def test_empty_and_nul_and_long(self):
         for bad in ["", "   \n\t", "a\x00b", "x" * 4097]:
             with self.subTest(bad=bad[:8]):
-                with self.assertRaises(CairnlyError):
+                with self.assertRaises(WechatCLIError):
                     sender.validate_text(bad)
         self.assertEqual(sender.validate_text("你好\nworld"), "你好\nworld")
 
@@ -126,7 +126,7 @@ class TestVoiceFileFallback(unittest.TestCase):
     def test_missing_route_falls_back_to_attachment(self):
         s = self._sender()
         with mock.patch(
-            "cairnly.voice_route.find_loopback_device",
+            "wechatcli.voice_route.find_loopback_device",
             side_effect=voice_route.VoiceRouteUnavailable("未安装虚拟声卡"),
         ):
             result = s.send_voice_file(
@@ -140,7 +140,7 @@ class TestVoiceFileFallback(unittest.TestCase):
     def test_missing_route_with_fallback_disabled_raises(self):
         s = self._sender()
         with mock.patch(
-            "cairnly.voice_route.find_loopback_device",
+            "wechatcli.voice_route.find_loopback_device",
             side_effect=voice_route.VoiceRouteUnavailable("未安装虚拟声卡"),
         ):
             with self.assertRaises(voice_route.VoiceRouteUnavailable):
@@ -161,13 +161,13 @@ class TestAttachmentAndVoiceValidation(unittest.TestCase):
             self.assertEqual((full, name, size), (txt, "note.txt", 5))
             full, name, size = sender.validate_attachment(png, image_only=True)
             self.assertEqual((full, name, size), (png, "pic.PNG", 3))
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 sender.validate_attachment(txt, image_only=True)
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 sender.validate_attachment(os.path.join(tmp, "missing.txt"))
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 sender.validate_attachment(tmp)
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 sender.validate_attachment("  ")
 
     def test_voice_duration_bounds(self):
@@ -175,7 +175,7 @@ class TestAttachmentAndVoiceValidation(unittest.TestCase):
         self.assertEqual(sender.validate_voice_seconds(60), 60.0)
         for bad in (0.5, 60.1, True, "3", None):
             with self.subTest(bad=bad):
-                with self.assertRaises(CairnlyError):
+                with self.assertRaises(WechatCLIError):
                     sender.validate_voice_seconds(bad)
 
 
@@ -183,13 +183,13 @@ class TestMomentValidation(unittest.TestCase):
     def test_moment_text_and_images_rules(self):
         self.assertEqual(moments_ui.validate_moment_text(None), "")
         self.assertEqual(moments_ui.validate_moment_text("你好\n世界"), "你好\n世界")
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             moments_ui.validate_moment_text("bad\x00text")
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             moments_ui.validate_moment_text("a" * 8193)
         self.assertEqual(len(moments_ui.validate_moment_text("😀" * 4096)), 4096)
         self.assertEqual(moments_ui.validate_moment_images(None), [])
-        with self.assertRaises(CairnlyError):
+        with self.assertRaises(WechatCLIError):
             moments_ui.validate_moment_images("not-a-list")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,11 +203,11 @@ class TestMomentValidation(unittest.TestCase):
             with open(txt, "wb") as f:
                 f.write(b"x")
             self.assertEqual(len(moments_ui.validate_moment_images(pngs[:9])), 9)
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 moments_ui.validate_moment_images(pngs)
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 moments_ui.validate_moment_images([txt])
-            with self.assertRaises(CairnlyError):
+            with self.assertRaises(WechatCLIError):
                 moments_ui._normalize_input("  ", [])
             text, images = moments_ui._normalize_input("", [pngs[0]])
             self.assertEqual((text, len(images)), ("", 1))
