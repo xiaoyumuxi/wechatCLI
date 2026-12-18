@@ -51,6 +51,7 @@ _MISS = object()
 _SLOW_METHODS = frozenset({
     "media.fetch", "media.status", "export.run", "keys.extract",
     "search.rebuild", "moments.page", "moments.interactions",
+    "message.send",
 })
 
 
@@ -461,6 +462,7 @@ class RpcServer:
         "keys.extract": "_m_keys_extract",
         "chats.list": "_m_chats_list",
         "messages.page": "_m_messages_page",
+        "message.send": "_m_message_send",
         "contacts.search": "_m_contacts_search",
         "groups.list": "_m_groups_list",
         "groups.members": "_m_groups_members",
@@ -758,6 +760,24 @@ class RpcServer:
         }
 
     # ------------------------------------------------------------------ 联系人/群/标签
+    def _m_message_send(self, params: dict) -> dict:
+        chat = params.get("chat") or params.get("username")
+        if not isinstance(chat, str) or not chat.strip():
+            raise RpcError(-32602, "缺少参数: chat")
+        text = params.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise RpcError(-32602, "缺少参数: text")
+        timeout = _float_param(params, "timeout", 5.0, 1.0, 60.0)
+        db = self._get_db()
+        from wechatauto.sender import WeChatSender
+        try:
+            return WeChatSender(db, timeout=timeout).send_text(
+                chat.strip(), text, dry_run=bool(params.get("dry_run")))
+        except RpcError:
+            raise
+        except Exception as exc:
+            raise RpcError(-32000, "发送失败: %s" % exc)
+
     def _m_contacts_search(self, params: dict) -> dict:
         query = params.get("query")
         if not isinstance(query, str) or not query.strip():

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -402,6 +403,38 @@ class TestListenerAndSettings(RpcTestBase):
         rb = by_id[7]["result"]
         self.assertFalse(rb["ok"])
         self.assertFalse(rb["available"])
+
+
+class TestMessageSend(RpcTestBase):
+    def test_validation_and_dispatch(self):
+        calls = []
+
+        class FakeSender:
+            def __init__(self, db, timeout=5.0):
+                self.timeout = timeout
+
+            def send_text(self, chat, text, dry_run=False):
+                calls.append((chat, text, dry_run))
+                return {"sent": not dry_run, "dry_run": dry_run,
+                        "username": "wxid_a", "display_name": "A",
+                        "text": text}
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "message.send",
+             "params": {"text": "hi"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "message.send",
+             "params": {"chat": "A", "text": "  "}},
+            {"jsonrpc": "2.0", "id": 3, "method": "message.send",
+             "params": {"chat": "A", "text": "hello", "dry_run": True,
+                        "timeout": 3}},
+        ]
+        with mock.patch("wechatauto.sender.WeChatSender", FakeSender):
+            out = self.run_rpc(reqs, workers=1)
+        by_id = {o["id"]: o for o in out if "id" in o}
+        self.assertEqual(by_id[1]["error"]["code"], -32602)
+        self.assertEqual(by_id[2]["error"]["code"], -32602)
+        self.assertTrue(by_id[3]["result"]["dry_run"])
+        self.assertEqual(calls, [("A", "hello", True)])
 
 
 if __name__ == "__main__":

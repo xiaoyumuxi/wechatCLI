@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """macOS 微信 4.x 本地库读取命令行入口：``python -m wechatauto <子命令>``。
 
-只提供只读能力：会话、消息、导出、本机图片解密、监听、朋友圈缓存、体检。
-界面发送/原图下载/朋友圈互动属于 Windows 客户端能力，不在本工具范围内。
+读能力：会话、消息、导出、本机图片解密、监听、朋友圈缓存、体检。
+可选发送：``send`` 通过 macOS Accessibility 接口操作已登录微信窗口发送文本
+（需要给终端授予辅助功能权限），其余命令不驱动微信界面。
 """
 import argparse
 import io
@@ -222,6 +223,27 @@ def cmd_images(args):
     return 1 if bad else 0
 
 
+def cmd_send(args):
+    db = _db()
+    from wechatauto.sender import WeChatSender
+    try:
+        result = WeChatSender(db).send_text(
+            args.chat, args.text, dry_run=args.dry_run)
+    except Exception as exc:
+        return _die("发送失败：%s" % exc)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("dry_run"):
+        print("校验通过：%s（%s），未发送（dry-run）"
+              % (result.get("display_name"), result.get("username")))
+    else:
+        print("已发送给 %s（%s）"
+              % (result.get("display_name"), result.get("username")))
+        if result.get("previous_chat") and not result.get("restored_previous"):
+            print("（未能切回原会话：%s）" % result.get("previous_chat"))
+    return 0
+
+
 def cmd_listen(args):
     db = _db()
     from wechatauto.db import Listener
@@ -431,6 +453,14 @@ def build_parser():
     s.add_argument("--type")
     s.add_argument("--out", help="默认 <会话名>_<日期>.txt（UTF-8）")
 
+    s = add("send", cmd_send,
+            "通过微信界面发送文本（需要辅助功能权限，会激活微信窗口）")
+    s.add_argument("chat", help="会话名 / 昵称 / 备注 / wxid / 群号")
+    s.add_argument("text", help="要发送的文本")
+    s.add_argument("--dry-run", action="store_true",
+                   help="只打开会话并校验输入框，不点击发送")
+    s.add_argument("--json", action="store_true")
+
     s = add("images", cmd_images, "下载某个会话的本机图片（解密本地缓存）")
     s.add_argument("chat")
     s.add_argument("--limit", type=int, default=50)
@@ -495,6 +525,7 @@ ALIASES = {
     "图片": "images", "下载图片": "images", "图": "images", "dl": "images",
     "听": "listen", "监听": "listen",
     "朋友圈": "moments",
+    "发送": "send", "发": "send",
 }
 
 _MENU = (

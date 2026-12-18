@@ -1,7 +1,9 @@
-"""wechatauto —— macOS 微信 4.x 本地数据读取（只读）。
+"""wechatauto —— macOS 微信 4.x 本地数据读取库。
 
 读路径：SQLCipher 数据库解密、消息/会话/联系人、媒体本地解密、朋友圈读取、
 Listener 监听、macOS 密钥提取（``wechatauto.macos_keys``）。
+可选发送：``WeChatSender`` 通过系统 Accessibility 接口操作已登录的微信窗口
+发送文本，默认不会触发。
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ _LAZY_ATTRS = {
     "MomentDB": (".moment", "MomentDB"),
     "MomentComment": (".moment", "MomentComment"),
     "MomentObserver": (".moment_observer", "MomentObserver"),
+    "WeChatSender": (".sender", "WeChatSender"),
 }
 
 
@@ -59,6 +62,7 @@ __all__ = [
     "MomentDB",
     "MomentComment",
     "MomentObserver",
+    "WeChatSender",
     "WxParam",
     "WxResponse",
     "wxlog",
