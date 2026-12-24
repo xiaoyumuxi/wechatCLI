@@ -25,6 +25,26 @@ python3 -m venv .venv
 
 安装后可以直接使用 `.venv/bin/wechatcli`，或使用 `.venv/bin/python -m wechatcli`（下文统一用后者）。Windows 下命令相同，把 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。
 
+## 对话小报：NSH 原生桌面界面
+
+桌面入口是 `desktop/App.tsx`，使用 [Native Shell](https://nsh.dev/docs/installation) **0.11.0** 的 TSX 和 `nsh/base`；日期时间选择器来自社区组件库 `nsh-design` **0.6.0**（原生 nshm，首次构建需要 Rust 工具链）。请在项目源码目录使用可编辑安装的 Python 包，旧环境需重新执行 `pip install -e .` 注册 `wechatcli-digest`。
+
+**一条命令启动**：项目根目录直接运行 `.venv/bin/python -m wechatcli digest`（Windows：`.\.venv\Scripts\python.exe -m wechatcli digest`）即可实时打开小报，不需要先进入交互菜单；等价入口仍是交互菜单 **8 · 打开对话小报**。运行中保留这个终端，窗口顶部会显示「微信实时」。
+
+1. 选择账号和会话，在「总结设置」里选 OpenAI 兼容、Anthropic 或 Gemini，填写服务地址、模型与密钥。服务配置和 API 密钥保存在本机应用数据（`com.wechatcli.digest/storage.json`），下次打开无需重填；不写入项目，也不会随分享的图片导出。菜单入口只共享当前已打开的账号；已持有多个授权读取器的 Python 宿主也可调用 `wechatcli.digest_session.open_desktop(reader_a, reader_b)`，在窗口里切换账号。
+2. 点击 **刷新微信并生成小报**，首次使用或更换范围时确认发送。每次先通过 `get_sessions()` 刷新列表，再对勾选的会话按 ID 拉取消息。「总结范围」默认「继续增量」：首次回看 24 小时，之后用 `get_new_messages()` 从上次成功位置继续。也可选最近半小时、1 小时、3 小时、半天、1 天、3 天、7 天、从最早开始，或自定义本地起止时间（含开始、不含结束，用日期时间选择器点选日历与时分）；回看用 `get_messages_before()` 倒序翻页。各范围的进度和最新图片按账号、会话、范围分别保存，回看历史不会改动日常增量进度。读取的是微信已同步到本机、项目可读的记录，不会强制触发手机或服务器同步。无需建立 `index.db` 或手动点「刷新微信」。
+3. 每个会话单独总结和出图，默认上限 200 条有效文本，可调整为 1–5000 条。超出的消息按顺序留到下次；长对话按字数分批请求模型并按顺序拼接，任一批失败整次作废、不推进进度。小报按对话顺序分轮：每轮写具体主题、简要背景，以及「微信昵称：这人具体说了什么／怎么回应」；隔了别的话题再聊回来会另起一轮，不生成待办。昵称由程序按模型引用的原消息行号回填（群聊用本人昵称而非你的备注，自己用本人昵称），查不到名字时不猜。无新增不请求模型；刷新中断不回退旧索引，单会话失败可重试。可翻页查看和另存 PNG。关闭窗口后本次连接结束。
+
+**离线入口**：执行 `.venv/bin/python -m wechatcli digest --offline`（或激活虚拟环境后 `nsh run desktop`）。这里可用虚构数据生成示例图，也可点「读取本机」或「添加索引」读取已有的 `index.db`（支持 `WECHATCLI_INDEX_PATH`）。此模式不刷新微信；旧索引缺少账号信息时按文件路径隔离，请勿将不同账号的数据轮流覆盖到同一文件。离线索引和实时账号不共用进度。
+
+**独立打包与上游 API**：`nsh package desktop --target macos --out dist --sign -` 可生成可单独分发的 `dist/对话小报.app`（约 30 MB，无需项目源码目录即可打开）。桌面端通过 `desktop/upstream.ts` 访问上游：
+
+- 默认（未配置 `WECHATCLI_DIGEST_API`）：启动 `wechatcli-digest`，用 stdin/stdout 交换一条 JSON 请求/应答；安装包内需保证它在 PATH 中。从 Finder 直接双击打包 App 时没有终端环境变量，可先用终端 `open -n dist/对话小报.app --env PATH="$PWD/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" --env WECHATCLI_DIGEST_LIVE=1` 启动，或改用下面的 HTTP 上游。
+- HTTP 上游：设置 `WECHATCLI_DIGEST_API=http://127.0.0.1:8756`（仅允许本机回环地址），请求为 `POST /` 的 JSON（与 stdin 协议相同），应答为 `{ok: true, ...}`。项目自带参考实现：`.venv/bin/python -m wechatcli digest-serve --port 8756`；实时读取加 `WECHATCLI_DIGEST_LIVE=1`，也可用 `.venv/bin/python -m wechatcli digest --api http://127.0.0.1:8756` 直接打开窗口。
+- 后续新增自己的 API：实现同一 JSON 应答约定并通过 `WECHATCLI_DIGEST_API` 指向它；界面只依赖 `desktop/upstream.ts` 与 `client.ts` 的请求封装。
+
+**进度与隐私**：确认后向所选服务发送本批消息的微信昵称、文字和时间（`wxid_*`、`@chatroom` 这类内部 ID 会被隐藏），正文可能含隐私；长对话可能分批、多次计费。API 密钥保存在本机应用数据中；如果电脑由他人共用，请在使用后于设置里清空密钥。只有 PNG 校验成功后，才按账号和会话保存最新一张图及消息游标。小报进度库为应用数据目录下的 `wechatcli/digest/reports.db`，独立于 ChatLab，可用 `WECHATCLI_DIGEST_DIR` 覆盖进度目录。图片含摘要，请妥善保管。
+
 ## 首次使用：提取数据库密钥
 
 微信 4.x 的每个库用独立 AES-256 密钥加密（由账号主口令 + 库文件 salt 经 PBKDF2-SHA512 256000 轮派生）。

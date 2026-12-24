@@ -47,6 +47,7 @@ dependencies = [
 
 [project.scripts]
 wechatcli = "wechatcli.cli:main"
+wechatcli-digest = "wechatcli.digest:main"
 
 [project.urls]
 Homepage = "https://github.com/xiaoyumuxi/wechatCLI"

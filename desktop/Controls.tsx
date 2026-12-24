@@ -1,0 +1,192 @@
+import { Image, Scroll, Text, View, signal } from "nsh";
+import { Button, Input, Select } from "nsh/base";
+import { DatePicker } from "nsh-design";
+import down from "./icons/down.svg";
+import { protocols, type Provider, type Settings, type SummaryRange } from "./client";
+
+type Item = { title: string; value: string };
+
+export function Pick(p: {
+  label: string; id: string; items: Item[]; value: string; disabled?: boolean; onPick: (v: string) => void;
+}) {
+  const title = () => p.items.find(item => item.value === p.value)?.title ?? p.label;
+  return (
+    <Select items={p.items} value={p.value} testID={p.id} accessibilityLabel={p.label} disabled={p.disabled}
+      onChange={({ value }) => { if (value && value !== p.value) p.onPick(value); }}
+      popupClass="rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg"
+      itemClass="rounded-lg px-3 py-2 text-sm text-slate-800 focus:bg-indigo-50 focus:text-indigo-700"
+      trigger={
+        <View class="h-10 flex-row items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-indigo-300">
+          <Text class="flex-1 truncate text-sm font-medium text-slate-800">{title()}</Text>
+          <Image src={down} class="size-4" />
+        </View>
+      } />
+  );
+}
+
+const ranges = [
+  { value: "incremental", title: "继续增量" }, { value: "custom", title: "自定义起止" },
+  { value: "0.5", title: "最近半小时" }, { value: "1", title: "最近 1 小时" },
+  { value: "3", title: "最近 3 小时" }, { value: "12", title: "最近半天" },
+  { value: "24", title: "最近 1 天" }, { value: "72", title: "最近 3 天" },
+  { value: "168", title: "最近 7 天" }, { value: "0", title: "从最早开始" },
+];
+
+function localMinute(seconds: number) {
+  const d = new Date(seconds * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${String(d.getFullYear()).padStart(4, "0")}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+// DatePicker 的值是本地时间 "YYYY-MM-DDTHH:mm"，展示时换回空格分隔。
+function pickerMinute(seconds: number) {
+  return localMinute(seconds).replace(" ", "T");
+}
+function parsePicker(value: string) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::00)?$/.exec(value.trim());
+  if (!match) return null;
+  const [, year, month, day, hour, minute] = match.map(Number);
+  const d = new Date(year, month - 1, day, hour, minute);
+  if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day ||
+      d.getHours() !== hour || d.getMinutes() !== minute) return null;
+  return d.getTime() / 1000;
+}
+// nsh-design 的 DatePicker 已带日历图标、弹出日历和时间字段，这里只保留页面标签与受控值。
+function DateTimeField(p: { id: string; label: string; value: string; onChange: (v: string) => void }) {
+  return (
+    <View class="flex-1 gap-1">
+      <Text class="text-[11px] text-slate-500">{p.label}</Text>
+      <DatePicker testID={p.id} accessibilityLabel={p.label + "时间"} placeholder="选择日期时间"
+        value={p.value || null} timePrecision="minute" dateFormat="%Y-%m-%d %H:%M"
+        onChange={value => { if (typeof value === "string") p.onChange(value); }} />
+    </View>
+  );
+}
+function period(hours: number) {
+  return ranges.find(r => r.value === String(hours))?.title ?? `最近 ${hours} 小时`;
+}
+export function rangeTitle(s: SummaryRange) {
+  if (s.mode === "custom") return `${localMinute(s.start)} 至 ${localMinute(s.end)}（不含结束）`;
+  if (s.mode === "recent") return period(s.hours);
+  return `继续增量（首次${s.hours === 24 ? "最近 24 小时" : period(s.hours)}）`;
+}
+
+export function Options(p: {
+  settings: Settings; apiKey: string; cancel: () => void; apply: (s: Settings, key: string) => void;
+}) {
+  const provider = signal<Provider>(p.settings.provider);
+  const url = signal(p.settings.base_url);
+  const model = signal(p.settings.model);
+  const secret = signal(p.apiKey);
+  const limit = signal(String(p.settings.limit));
+  const firstHours = p.settings.mode === "incremental" ? p.settings.hours : p.settings.firstHours ?? 24;
+  const range = signal(p.settings.mode === "recent" ? String(p.settings.hours) : p.settings.mode);
+  const start = signal(p.settings.mode === "custom" ? pickerMinute(p.settings.start) : "");
+  const end = signal(p.settings.mode === "custom" ? pickerMinute(p.settings.end) : "");
+  const error = signal("");
+  function changeProtocol(id: string) {
+    const type = id as Provider;
+    provider.set(type);
+    url.set(protocols[type].base_url);
+    model.set(protocols[type].model);
+    secret.set("");
+  }
+  function changeRange(value: string) {
+    if (value === "custom" && !start() && !end()) {
+      // 默认填最近 24 小时，直接打开日历即可调整，不用先面对两个空框。
+      const now = Math.floor(Date.now() / 60000) * 60;
+      start.set(pickerMinute(now - 86400));
+      end.set(pickerMinute(now));
+    }
+    range.set(value);
+    error.set("");
+  }
+  function apply() {
+    const base = url().trim().replace(/\/+$/, "");
+    if (!/^\d{1,4}$/.test(limit()) || Number(limit()) < 1 || Number(limit()) > 5000) {
+      error.set("每次可总结 1 到 5000 条，请输入整数。"); return;
+    }
+    let selected: SummaryRange;
+    if (range() === "custom") {
+      const from = parsePicker(start()), to = parsePicker(end());
+      if (from === null || to === null) {
+        error.set("请选择开始时间和结束时间。"); return;
+      }
+      if (from >= to) { error.set("开始时间必须早于结束时间。"); return; }
+      selected = { mode: "custom", hours: 24, start: from, end: to };
+    } else if (range() === "incremental") {
+      selected = { mode: "incremental", hours: firstHours };
+    } else {
+      selected = { mode: "recent", hours: Number(range()) };
+    }
+    // 禁止把含用户信息、查询参数等的地址写入普通偏好存储。
+    if (!/^https:\/\/[a-zA-Z0-9.-]+(:\d{1,5})?(\/[\w.~/\-]*)?$/.test(base) &&
+        !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?(\/[\w.~/\-]*)?$/.test(base)) {
+      error.set("请填写 HTTPS 地址；本机可用 HTTP。不要在地址里放密钥或参数。"); return;
+    }
+    if (!model().trim()) { error.set("请填写模型名。"); return; }
+    p.apply({ provider: provider(), base_url: base, model: model().trim(),
+      limit: Number(limit()), firstHours, ...selected }, secret().trim());
+  }
+  return (
+    <Scroll testID="settings-scroll" class="flex-1 bg-[#f2f4fa]" contentClass="items-center p-5">
+      <View class="w-full max-w-[492px] shrink-0 gap-4 rounded-2xl border border-slate-200 bg-white p-6">
+        <View class="flex-row items-center justify-between">
+          <Text class="text-xl font-semibold text-[#14213d]">总结设置</Text>
+          <Button testID="cancel" onPress={p.cancel} class="rounded-md px-3 py-1.5 hover:bg-slate-100"><Text class="text-sm text-slate-600">取消</Text></Button>
+        </View>
+        <View class="flex-row gap-4">
+          <View class="flex-1 gap-1.5">
+            <Text class="text-xs font-medium text-slate-600">总结范围</Text>
+            <Pick id="hours" label="总结范围" items={ranges} value={range()} onPick={changeRange} />
+          </View>
+          <View class="flex-1 gap-1.5">
+            <Text class="text-xs font-medium text-slate-600">每个会话上限 · 1–5000 条</Text>
+            <Input class="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-900 focus:border-indigo-400" testID="limit"
+              accessibilityLabel="每个会话上限" value={limit()} onChange={({value}) => limit.set(value)} />
+          </View>
+        </View>
+        <If when={range() === "custom"}>
+          <View class="gap-2">
+            <Text class="text-xs font-medium text-slate-600">本地时间 · 含开始，不含结束</Text>
+            <View class="flex-row gap-4">
+              <DateTimeField id="start" label="开始" value={start()} onChange={value => { start.set(value); error.set(""); }} />
+              <DateTimeField id="end" label="结束" value={end()} onChange={value => { end.set(value); error.set(""); }} />
+            </View>
+          </View>
+        </If>
+        <Text class="text-xs leading-5 text-slate-500">{range() === "incremental"
+          ? `首次：${period(firstHours)}。之后从上次出图的位置继续，超出上限的消息留到下次。`
+          : "只总结所选时段的消息，单独记录进度，不影响继续增量。"}</Text>
+        <View class="h-px bg-slate-100" />
+        <View class="gap-1.5">
+          <Text class="text-xs font-medium text-slate-600">AI 服务协议</Text>
+          <Pick id="provider" label="AI 服务协议" items={Object.entries(protocols).map(([value, item]) => ({value, title: item.title}))}
+            value={provider()} onPick={changeProtocol} />
+        </View>
+        <View class="gap-1.5">
+          <Text class="text-xs font-medium text-slate-600">服务地址 · 含版本路径</Text>
+          <Input testID="url" value={url()} autoCorrect={false} accessibilityLabel="服务地址"
+            class="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-900 focus:border-indigo-400"
+            onChange={({value}) => { if (url() !== value) secret.set(""); url.set(value); }} />
+        </View>
+        <View class="gap-1.5">
+          <Text class="text-xs font-medium text-slate-600">模型名称</Text>
+          <Input testID="model" value={model()} autoCorrect={false} accessibilityLabel="模型名称"
+            class="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-900 focus:border-indigo-400"
+            onChange={({value}) => model.set(value)} />
+        </View>
+        <View class="gap-1.5">
+          <Text class="text-xs font-medium text-slate-600">API 密钥 · 保存在本机</Text>
+          <Input testID="api-key" value={secret()} masked autoCorrect={false} autoComplete="off" accessibilityLabel="API 密钥"
+            placeholder="本机 OpenAI 兼容服务可留空" class="h-10 rounded-lg border border-slate-200 px-3 text-sm text-slate-900 focus:border-indigo-400"
+            onChange={({value}) => secret.set(value)} />
+        </View>
+        <Text class="text-xs leading-5 text-slate-500">密钥保存在本机应用数据中，不写入项目文件，也不会随分享的图片导出；更换协议或地址需重新输入。生成时会向所选 AI 服务发送本批消息的微信昵称、文字和时间。正文不会自动脱敏。长对话可能分批发送、多次计费。更改时间、账号、服务、勾选会话或条数上限后需重新确认。</Text>
+        <If when={error()}><Text class="text-sm text-red-700">{error()}</Text></If>
+        <Button testID="apply" class="h-10 items-center justify-center rounded-lg bg-[#4556db] hover:bg-indigo-700" onPress={apply}>
+          <Text class="text-sm font-semibold text-white">保存设置</Text>
+        </Button>
+      </View>
+    </Scroll>
+  );
+}

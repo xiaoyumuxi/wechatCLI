@@ -376,6 +376,27 @@ def cmd_listen(args):
     return 0
 
 
+def cmd_digest(args):
+    """打开对话小报：默认直接连当前微信账号；--offline 用示例或本机索引。"""
+    from wechatcli.digest_session import LiveError, open_desktop, open_standalone
+    try:
+        if args.offline or args.api:
+            return int(open_standalone(live=not args.offline, api=args.api) or 0)
+        db = _db(getattr(args, "account", None))
+        return int(open_desktop(db) or 0)
+    except LiveError as exc:
+        return _die(str(exc))
+
+
+def cmd_digest_serve(args):
+    """启动本机 HTTP 上游 API，供独立运行的小报应用连接。"""
+    from wechatcli import digest
+    try:
+        return int(digest.serve(port=args.port) or 0)
+    except OSError as exc:
+        return _die("无法监听 127.0.0.1:%d：%s" % (args.port, exc))
+
+
 def cmd_serve(args):
     """启动 JSON-RPC 2.0 stdio sidecar：stdout 只输出 JSON 行。"""
     try:
@@ -676,6 +697,20 @@ def build_parser():
     s.add_argument("--python", default=None,
                    help="schedule：定时任务使用的 Python（默认当前解释器）")
 
+    s = add("digest", cmd_digest,
+            "打开对话小报桌面窗口（一条命令直达；默认实时读取当前微信账号）")
+    s.add_argument("--offline", action="store_true",
+                   help="离线模式：只用示例或本机索引，不读取微信")
+    s.add_argument("--account",
+                   help="指定微信账号目录名（默认自动选最近活跃账号）")
+    s.add_argument("--api",
+                   help="使用本机 HTTP 上游 API 地址（如 http://127.0.0.1:8756），不启动内置助手")
+
+    s = add("digest-serve", cmd_digest_serve,
+            "启动对话小报本机 HTTP 上游 API（仅绑定 127.0.0.1，默认端口 8756）")
+    s.add_argument("--port", type=int, default=8756,
+                   help="监听端口（默认 8756）")
+
     s = add("serve", cmd_serve,
             "以 JSON-RPC 2.0 stdio sidecar 方式运行（stdout 只输出 JSON）")
     s.add_argument("--account", help="指定微信账号目录名（默认自动选最近活跃账号）")
@@ -701,6 +736,7 @@ ALIASES = {
     "发送语音": "send-voice", "发语音": "send-voice",
     "发朋友圈": "post-moment", "发表朋友圈": "post-moment",
     "朋友圈发送": "post-moment",
+    "小报": "digest", "对话小报": "digest", "desktop": "digest",
 }
 
 _MENU = (
@@ -711,6 +747,7 @@ _MENU = (
     ("5", "看朋友圈", "moments"),
     ("6", "列出会话（不知道名字时先看这个）", "sessions"),
     ("7", "体检：账号 / 密钥", "doctor"),
+    ("8", "打开对话小报（使用当前微信账号）", "digest"),
     ("0", "退出", None),
 )
 
@@ -775,6 +812,15 @@ def menu():
             print("没有这个选项。")
             continue
         try:
+            if cmd == "digest":
+                # 只共享菜单已经打开的账号，窗口退出即关闭连接。
+                from wechatcli.digest_session import LiveError, open_desktop
+                try:
+                    if open_desktop(db):
+                        print("小报窗口未正常退出，请检查 NSH 运行环境。")
+                except LiveError as exc:
+                    print("× %s" % exc)
+                continue
             if cmd in ("moments", "sessions", "doctor"):
                 a = p.parse_args([cmd])
                 rc = int(a.func(a) or 0)
