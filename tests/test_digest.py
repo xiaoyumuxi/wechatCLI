@@ -72,6 +72,21 @@ class DigestTest(unittest.TestCase):
         req.update(changes)
         return digest.handle(req)
 
+    def test_confirmed_images_forwarded_only_with_text(self):
+        account = self.index()
+        encoded = base64.b64encode(self.png).decode('ascii')
+        opts = dict(attachments=[encoded], images_confirmed=True)
+        self.assertEqual(self.call(account, **opts)['status'], 'empty')
+        self.add('参考这张图')
+        for bad in ({'attachments': [encoded]}, {'images_confirmed': True},
+                    dict(opts, attachments=['???']), dict(opts, attachments=[encoded]*4)):
+            self.assertFalse(self.call(account, **bad)['ok'])
+        self.provider.assert_not_called()
+        response = self.call(account, **opts)
+        self.assertEqual(response['images_sent'], 1)
+        self.assertEqual(self.provider.call_args.kwargs, {'attachments': [self.png]})
+        self.assertNotIn(encoded, json.dumps(self.provider.call_args.args))
+
     def test_discovery(self):
         self.assertEqual(digest.handle({'op': 'accounts'}), {'ok': True, 'accounts': [], 'missing': 0})
         self.assertFalse(self.path.exists())

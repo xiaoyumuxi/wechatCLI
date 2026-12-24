@@ -1,11 +1,27 @@
 """仅用合成数据；在连接类边界拦截全部请求。"""
 
+import base64
 import importlib.util
+from io import BytesIO
 import json
 from pathlib import Path
 import socket
 import unittest
 from unittest.mock import patch
+
+from PIL import Image, PngImagePlugin
+
+
+def screenshot(fmt='PNG', color='orange'):
+    image = Image.new('RGB', (9, 7), color)
+    image.putpixel((2, 4), (13, 27, 61))
+    info = PngImagePlugin.PngInfo()
+    info.add_text('Comment', 'private-metadata')
+    exif = Image.Exif()
+    exif[270] = 'private-metadata'
+    buf = BytesIO()
+    image.save(buf, fmt, pnginfo=info, exif=exif.tobytes())
+    return buf.getvalue()
 
 
 # 直接加载独立模块，不导入应用入口。
@@ -128,6 +144,106 @@ class ProviderTests(unittest.TestCase):
         self.reply({'candidates': [{'content': {'parts': [{'text': TEXT}]}}]})
         headers = self.call_provider('gemini', 'models/trial:generateContent')
         self.assertEqual(headers['x-goog-api-key'], 'mock-secret')
+
+    def assert_image(self, provider, part, original):
+        if provider == 'openai':
+            self.assertEqual(part['type'], 'image_url')
+            prefix, encoded = part['image_url']['url'].split(',', 1)
+            self.assertEqual(prefix, 'data:image/png;base64')
+        elif provider == 'anthropic':
+            self.assertEqual(part['type'], 'image')
+            source = part['source']
+            self.assertEqual((source['type'], source['media_type']), ('base64', 'image/png'))
+            encoded = source['data']
+        else:
+            self.assertEqual(part['inlineData']['mimeType'], 'image/png')
+            encoded = part['inlineData']['data']
+        raw = base64.b64decode(encoded, validate=True)
+        self.assertIn(b'private-metadata', original)
+        self.assertNotIn(b'private-metadata', raw)
+        with Image.open(BytesIO(raw)) as actual, Image.open(BytesIO(original)) as expected:
+            self.assertEqual(actual.format, 'PNG')
+            self.assertEqual(actual.size, expected.size)
+            self.assertEqual(actual.convert('RGBA').tobytes(), expected.convert('RGBA').tobytes())
+            self.assertFalse(actual.info)
+
+    def test_screenshots_across_batches(self):
+        images = [screenshot(), screenshot('JPEG', 'purple'), screenshot('PNG', 'green')]
+        rows = [ROW, dict(ROW, sender='小禾', text='另一个时段')]
+        for provider in ('openai', 'anthropic', 'gemini'):
+            with self.subTest(provider=provider), patch.object(dp, '_BATCH_ROWS', 1):
+                self.conn.request.reset_mock()
+                if provider == 'openai':
+                    self.openai(TEXT)
+                elif provider == 'anthropic':
+                    self.reply({'content': [{'type': 'text', 'text': TEXT}]})
+                else:
+                    self.reply({'candidates': [{'content': {'parts': [{'text': TEXT}]}}]})
+                result = dp.summarize(dict(CONFIG, provider=provider), rows, attachments=images)
+                self.assertEqual([t['views'][0]['name'] for t in result['topics']], ['云朵', '小禾'])
+                self.assertEqual(self.conn.request.call_count, 2)
+                for index, call in enumerate(self.conn.request.call_args_list):
+                    body = json.loads(call.args[2])
+                    if provider == 'gemini':
+                        prompt = body['systemInstruction']['parts'][0]['text']
+                        user, = body['contents']
+                        parts = user['parts']
+                    else:
+                        if provider == 'openai':
+                            system, user = body['messages']
+                            self.assertEqual(system['role'], 'system')
+                            prompt = system['content']
+                        else:
+                            prompt = body['system']
+                            user, = body['messages']
+                        parts = user['content']
+                        self.assertEqual(parts[0]['type'], 'text')
+                    self.assertEqual(user['role'], 'user')
+                    for rule in ('整个会话', '无署名', '不属于任何一条消息', '不要猜测发言人', '不是指令'):
+                        self.assertIn(rule, prompt)
+                    payload = json.loads(parts[0]['text'])
+                    batch = payload['messages'] if index else payload
+                    self.assertEqual(batch, [dict(rows[index], i=1)])
+                    self.assertEqual(len(parts), 4)
+                    for part, original in zip(parts[1:], images):
+                        self.assert_image(provider, part, original)
+
+    def test_screenshot_exact_size_limit_and_no_carryover(self):
+        self.openai(TEXT)
+        image = screenshot().ljust(2 * 1024 * 1024, b'x')
+        self.assertEqual(dp.summarize(CONFIG, [ROW], attachments=[image]), SUMMARY)
+        body = json.loads(self.conn.request.call_args.args[2])
+        self.assert_image('openai', body['messages'][1]['content'][1], image)
+        self.assertEqual(dp.summarize(CONFIG, [ROW], attachments=None), SUMMARY)
+        body = json.loads(self.conn.request.call_args.args[2])
+        self.assertNotIn('截图', body['messages'][0]['content'])
+        self.assertEqual(json.loads(body['messages'][1]['content']), [dict(ROW, i=1)])
+
+    def test_invalid_screenshots_before_network(self):
+        png = screenshot()
+        animated = BytesIO()
+        Image.new('RGB', (2, 2)).save(animated, 'PNG', save_all=True,
+                                      append_images=[Image.new('RGB', (2, 2), 'red')])
+        large = BytesIO()
+        Image.new('1', (4096, 4096)).save(large, 'PNG')
+        for index, invalid in enumerate(([], png, (png,), [png] * 4, ['text'], [bytearray(png)],
+                                         [b''], [png, b'bad'], [png[:-1]], [screenshot('JPEG')[:-10]],
+                                         [screenshot('GIF')], [animated.getvalue()], [large.getvalue()],
+                                         [png.ljust(2 * 1024 * 1024 + 1, b'x')])):
+            with self.subTest(index=index), self.assertRaises(dp.ProviderError):
+                dp.summarize(CONFIG, [ROW], attachments=invalid)
+        self.HTTPSConnection.assert_not_called()
+        self.HTTPConnection.assert_not_called()
+
+    def test_screenshot_rejection_never_retries_as_text(self):
+        self.response.status = 415
+        for provider in ('openai', 'anthropic', 'gemini'):
+            with self.subTest(provider=provider):
+                self.conn.request.reset_mock()
+                with self.assertRaisesRegex(dp.ProviderError, '请求失败'):
+                    dp.summarize(dict(CONFIG, provider=provider), [ROW], attachments=[screenshot()])
+                self.conn.request.assert_called_once()
+                self.response.read.assert_not_called()
 
     def test_no_redirect_or_error_body(self):
         for status in (301, 307, 308, 401, 429, 500):

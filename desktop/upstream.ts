@@ -52,6 +52,7 @@ function requestHttp<T>(url: string, body: object, timeoutMs: number): Promise<T
       body: JSON.stringify(body),
       signal,
     }).then(async response => {
+      if (response.status === 413) { reject(new RequestTooLarge()); return; }
       const text = await response.text();
       if (done) return;
       done = true;
@@ -67,6 +68,27 @@ function requestHttp<T>(url: string, body: object, timeoutMs: number): Promise<T
         : "小报上游 API 连接失败，请确认服务地址和状态后重试。"));
     });
   });
+}
+
+export class RequestTooLarge extends Error {
+  constructor() { super("请求过大，请减少截图或压缩后重新选择。"); }
+}
+
+// NSH 最多排队 1 MiB。只重试未入队的块，绝不重发整个请求。
+export async function writeRequest(child: { write(text: string): void; end(): void }, text: string) {
+  const deadline = Date.now() + 30000;
+  for (let start = 0; start < text.length;) {
+    let stop = Math.min(start + 128 * 1024, text.length);
+    if (stop < text.length && /[\uD800-\uDBFF]/.test(text[stop - 1])) stop--;
+    try { child.write(text.slice(start, stop)); }
+    catch (e) {
+      if (!e || typeof e !== "object" || !("code" in e) || e.code !== "ERR_NSH_QUOTA_EXCEEDED" || Date.now() >= deadline) throw e;
+      await new Promise(resolve => setTimeout(resolve, 20));
+      continue;
+    }
+    start = stop;
+  }
+  child.end();
 }
 
 // 默认走固定的本地助手；配置 WECHATCLI_DIGEST_API 后可改为任意本机 HTTP 上游。
@@ -86,8 +108,10 @@ function requestStdio<T>(body: object, timeoutMs: number): Promise<T> {
         try { resolve(parseReply<T>(out)); }
         catch (error) { reject(error); }
       });
-      child.write(JSON.stringify(body) + "\n");
-      child.end();
+      void writeRequest(child, JSON.stringify(body) + "\n").catch(() => {
+        reject(new Error(unavailable));
+        try { child.kill(); } catch { /* 已退出 */ }
+      });
     } catch (e) {
       const code = e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : "";
       reject(new Error(code === "ERR_ACCESS_DENIED" ? "小报服务缺少本地执行权限。" : unavailable));

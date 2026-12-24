@@ -1,6 +1,7 @@
 import { Buffer } from "buffer";
 import { writeFile } from "fs/promises";
 import { FileDialog } from "nsh/desktop";
+import { maxScreenshots } from "./screenshots";
 import { linked, request } from "./upstream";
 export { linked };
 
@@ -113,15 +114,26 @@ export function chats(a: Account, range: SummaryRange) {
 export function latest(a: Account, chat: string, range: SummaryRange) {
   return request<{ report: Report | null }>({ op: "report", path: a.path, account: a.id, chat, ...rangeFields(range) });
 }
-export function generate(a: Account, chat: string, cfg: Settings, key: string, now: number) {
+export function generationBody(a: Account, chat: string, cfg: Settings, key: string, now: number, attachments: string[] = []) {
+  if (attachments.length > maxScreenshots || (attachments.length && a.id === example.id)) throw new Error("不能添加这些截图。");
   const { provider, model, base_url, limit } = cfg;
   const req = { op: "generate", path: a.path, account: a.id, chat, limit, ...rangeFields(cfg),
     ...(cfg.mode === "recent" ? { end: now + 1 } : {}) };
   if (a.id === example.id) {
     const { id, ...sample } = examples.find(s => s.id === chat)!;
-    return request<Result>({ ...req, sample }, 900000);
+    return { ...req, sample };
   }
-  return request<Result>({ ...req, config: { provider, model, base_url, api_key: key } }, 900000);
+  return { ...req, config: { provider, model, base_url, api_key: key },
+    ...(attachments.length ? { attachments, images_confirmed: true } : {}) };
+}
+
+export async function generate(...args: Parameters<typeof generationBody>) {
+  const result = await request<Result & { images_sent?: number }>(generationBody(...args), 900000);
+  const count = args[5]?.length ?? 0;
+  if (count && result.status === "created" && result.images_sent !== count) {
+    throw new Error("未确认截图已送入总结，请更新小报服务。");
+  }
+  return result;
 }
 
 export async function exportPng(name: string, report: Report) {
