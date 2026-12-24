@@ -34,3 +34,6 @@ memory/
 
 # runtime scratch
 tmp_sns_mapping/
+
+# local sync helper (not tracked)
+sync_chatlab.sh

@@ -305,8 +305,17 @@ class ChatLabClient:
     def _urllib_transport(self, method, url, headers, body, timeout):
         req = urllib.request.Request(url, data=body, method=method,
                                      headers=headers)
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if host in ("127.0.0.1", "localhost", "::1"):
+                # 本机 ChatLab API 不走系统代理：macOS 的 HTTP 代理会把
+                # 127.0.0.1 请求转给代理，返回 HTTP 405。
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({}))
+                resp_cm = opener.open(req, timeout=timeout)
+            else:
+                resp_cm = urllib.request.urlopen(req, timeout=timeout)
+            with resp_cm as resp:
                 return resp.status, resp.read()
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read()
