@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-design",
+      "version": "0.6.0",
+      "source": "crates.io",
+      "checksum": "sha256-d716a63e1cc6027eeae33758274cb3dc9e035f341682ac95bf5ddfd55b7c4f00",
+      "dir": "nsh-design/0.6.0",
+      "module": "nsh-design/native",
+      "exports": {
+        "nsh-design": "./src/index.ts",
+        "nsh-design/icons": "./src/icon.tsx",
+        "nsh-design/liquid": "./src/liquid.tsx",
+        "nsh-design/motion": "./src/motion.ts",
+        "nsh-design/themes": "./src/themes.ts",
+        "nsh-design/typography": "./src/typography.tsx"
+      }
+    }
+  ]
+}

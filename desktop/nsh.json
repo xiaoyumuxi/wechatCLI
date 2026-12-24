@@ -1,0 +1,38 @@
+{
+  "name": "对话小报",
+  "id": "com.wechatcli.digest",
+  "version": "0.1.0",
+  "build": 1,
+  "singleInstance": true,
+  "capabilities": {
+    "windows": true,
+    "fs": {
+      "write": [
+        "${pluginDir}/.nsh"
+      ]
+    },
+    "network": {
+      "hosts": [
+        "127.0.0.1",
+        "localhost",
+        "[::1]"
+      ]
+    },
+    "picker": true,
+    "process": {
+      "execute": [
+        "wechatcli-digest"
+      ],
+      "env": [
+        "WECHATCLI_INDEX_PATH",
+        "WECHATCLI_DIGEST_DIR",
+        "WECHATCLI_DIGEST_LINK",
+        "WECHATCLI_DIGEST_LIVE",
+        "WECHATCLI_DIGEST_API"
+      ]
+    }
+  },
+  "dependencies": {
+    "nsh-design": "^0.6.0"
+  }
+}
