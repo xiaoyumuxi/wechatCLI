@@ -7,6 +7,7 @@
   "capabilities": {
     "windows": true,
     "application": true,
+    "clipboard": true,
     "fs": {
       "write": [
         "${pluginDir}/.nsh"

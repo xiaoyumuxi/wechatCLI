@@ -419,6 +419,11 @@ await app.type('id:url','http://127.0.0.1:PORT/v1');
 await app.press('id:apply');
 await app.press('id:generate');
 await app.waitFor('id:yes');
+await app.keyboard.press('escape');
+await app.waitUntil(() => !app.shows('id:yes') && app.enabled('id:generate'));
+if (app.shows('id:poster')) throw Error('取消确认不应生成小报');
+await app.press('id:generate');
+await app.waitFor('id:yes');
 await app.press('id:yes');
 await app.waitFor('id:poster', {timeout: 10000});
 await app.waitUntil(() => app.enabled('id:generate'), {timeout: 10000});
@@ -434,7 +439,8 @@ if (app.shows('id:poster')) throw Error('刷新失败不能显示旧图');
             try:
                 proc = subprocess.run(['nsh', 'test', 'desktop/App.tsx', '--target', 'macos',
                                        '--headless', '--offline'], cwd=ROOT, env=env,
-                                      input=steps, text=True, capture_output=True, timeout=60)
+                                      # 冷启动需编译 nsh-design 和 macOS 宿主；界面步骤仍各自限时。
+                                      input=steps, text=True, capture_output=True, timeout=600)
                 self.assertEqual(proc.returncode, 0, (proc.stdout + proc.stderr)[-1200:])
             finally:
                 httpd.shutdown()
