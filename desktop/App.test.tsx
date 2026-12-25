@@ -167,6 +167,17 @@ test("筛选全选仅追加当前匹配，核对清除搜索，清空后可返�
   expect(app.shows("id:chat-market")).toBe(true);
 });
 
+test("宽窗口 Esc 退出设置并保留会话选择", async () => {
+  const app = await open("./App.tsx", { ...screen, width: 1360, height: 900 });
+  await app.waitUntil(() => app.enabled("id:generate"));
+  await app.press("id:settings");
+  expect(app.layout("id:apply")?.clipped).toBe(false);
+  await app.keyboard.press("escape");
+  expect(app.shows("id:apply")).toBe(false);
+  expect(app.texts()).toContain("已选 2");
+  expect(app.layout("id:generate")?.clipped).toBe(false);
+});
+
 test("最小窗口可调整范围，放大翻页后恢复会话栏", async () => {
   const app = await open("./App.tsx", { ...screen, width: 820, height: 620 });
   await app.waitUntil(() => app.enabled("id:generate"));

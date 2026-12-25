@@ -1,8 +1,13 @@
+/**
+ * 对话小报桌面端设置表单与下拉选择控件。
+ * 遵循「素笺·墨韵」视觉 Token，提供总结范围与 AI 服务分组配置、底部对齐动作栏及表单校验。
+ */
 import { Image, Scroll, Text, View, signal } from "nsh";
 import { Button, Input, Select } from "nsh/base";
 import { DatePicker } from "nsh-design";
 import down from "./icons/down.svg";
 import { protocols, type Provider, type Settings, type SummaryRange } from "./client";
+import { colors, continuousCurve, focusRing, shadows, tabularNums, ui } from "./theme";
 
 type Item = { title: string; value: string };
 
@@ -13,12 +18,14 @@ export function Pick(p: {
   return (
     <Select items={p.items} value={p.value} testID={p.id} accessibilityLabel={p.label} disabled={p.disabled}
       onChange={({ value }) => { if (value && value !== p.value) p.onPick(value); }}
-      popupClass="rounded-xl border border-[#dce1ed] bg-white p-1.5 shadow-lg"
-      itemClass="rounded-lg px-3 py-2 text-sm text-slate-800 focus:bg-indigo-50 focus:text-indigo-700"
+      popupClass="rounded-[12px] border border-[#E3DFD7] bg-[#FFFFFF] p-1.5"
+      popupStyle={{ boxShadow: shadows.popup, ...continuousCurve }}
+      itemClass="rounded-[8px] px-3 py-2 text-[14px] text-[#181B22] focus:bg-[#EBF1F8] focus:text-[#284B7A]"
       trigger={
-        <View class="h-10 flex-row items-center gap-2 rounded-lg border border-[#dce1ed] bg-white px-3 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-indigo-300">
-          <Text class="flex-1 truncate text-sm font-medium text-slate-800">{title()}</Text>
-          <Image src={down} class="size-4" />
+        <View class={`h-10 flex-row items-center gap-2 rounded-[8px] border border-[#E3DFD7] bg-[#FFFFFF] px-3 hover:bg-[#FAF9F6] ${focusRing}`}
+          style={continuousCurve}>
+          <Text class="flex-1 truncate text-[14px] font-medium text-[#181B22]">{title()}</Text>
+          <Image src={down} class="size-4" accessible={false} style={{ tintColor: colors.muted }} />
         </View>
       } />
   );
@@ -53,8 +60,8 @@ function parsePicker(value: string) {
 // nsh-design 的 DatePicker 已带日历图标、弹出日历和时间字段，这里只保留页面标签与受控值。
 function DateTimeField(p: { id: string; label: string; value: string; onChange: (v: string) => void }) {
   return (
-    <View class="flex-1 gap-1">
-      <Text class="text-xs text-[#53617a]">{p.label}</Text>
+    <View class="flex-1 gap-1.5">
+      <Text class="text-[12px] font-medium text-[#5E6575]">{p.label}</Text>
       <DatePicker testID={p.id} accessibilityLabel={p.label + "时间"} placeholder="选择日期时间"
         value={p.value || null} timePrecision="minute" dateFormat="%Y-%m-%d %H:%M"
         onChange={value => { if (typeof value === "string") p.onChange(value); }} />
@@ -68,6 +75,16 @@ export function rangeTitle(s: SummaryRange) {
   if (s.mode === "custom") return `${localMinute(s.start)} 至 ${localMinute(s.end)}（不含结束）`;
   if (s.mode === "recent") return period(s.hours);
   return `继续增量（首次${s.hours === 24 ? "最近 24 小时" : period(s.hours)}）`;
+}
+
+function SectionHeading(p: { title: string; subtitle: string }) {
+  return (
+    <View class="flex-row items-center gap-2">
+      <View class="h-3.5 w-[3px] rounded-full bg-[#284B7A]" />
+      <Text class="text-[14px] font-semibold text-[#181B22]">{p.title}</Text>
+      <Text class="text-[12px] text-[#5E6575]">{p.subtitle}</Text>
+    </View>
+  );
 }
 
 export function Options(p: {
@@ -85,6 +102,7 @@ export function Options(p: {
   const error = signal("");
   const hint = signal("");
   const detail = signal(false);
+
   function changeProtocol(id: string) {
     const type = id as Provider;
     provider.set(type);
@@ -136,91 +154,104 @@ export function Options(p: {
       limit: Number(limit()), firstHours, ...selected }, secret().trim());
   }
   const keyHint = () => provider() === "openai" ? "本机兼容服务可留空" : `填写 ${protocols[provider()].title} API 密钥`;
+
   return (
-    <View class="flex-1 bg-[#f2f4fa]">
-      <Scroll testID="settings-scroll" class="flex-1" contentClass="items-center px-5 pt-5 pb-4">
-        <View class="w-full max-w-[492px] shrink-0 gap-4 rounded-xl border border-[#dce1ed] bg-white p-6">
-          <Text class="text-[20px] font-semibold text-[#14213d]">总结设置</Text>
-          <View class="gap-3">
-            <Text class="text-[13px] font-semibold text-[#14213d]">总结范围</Text>
+    <View class="flex-1 bg-[#F4F2EE]">
+      <Scroll testID="settings-scroll" class="flex-1" contentClass="items-center px-6 pt-6 pb-8">
+        <View class="w-full max-w-[540px] shrink-0 gap-5 rounded-[12px] border border-[#E3DFD7] bg-[#FFFFFF] p-6"
+          style={{ boxShadow: shadows.card, ...continuousCurve }}>
+          <View class="gap-1 border-b border-[#ECE9E2] pb-4">
+            <Text class="text-[20px] font-semibold text-[#181B22]">总结设置</Text>
+            <Text class="text-[13px] text-[#5E6575]">{p.rangeOnly ? "调整本次总结的时间窗口与单会话消息上限。" : "配置消息总结范围与本机 AI 服务连接。"}</Text>
+          </View>
+          <View class="gap-3.5">
+            <SectionHeading title="总结范围" subtitle="各时段进度互不干扰" />
             <View class="flex-row gap-4">
               <View class="flex-1 gap-1.5">
-                <Text class="text-xs font-medium text-[#53617a]">范围</Text>
+                <Text class="text-[13px] font-medium text-[#363B47]">范围</Text>
                 <Pick id="hours" label="总结范围" items={ranges} value={range()} onPick={changeRange} />
               </View>
               <View class="flex-1 gap-1.5">
-                <Text class="text-xs font-medium text-[#53617a]">每个会话上限 · 1–5000 条</Text>
-                <Input class="h-10 rounded-lg border border-[#dce1ed] px-3 text-sm text-slate-900 focus:border-indigo-400 focus-visible:ring-2 focus-visible:ring-indigo-300" testID="limit"
-                  accessibilityLabel="每个会话上限" value={limit()} onChange={({value}) => { limit.set(value); error.set(""); }} />
+                <Text class="text-[13px] font-medium text-[#363B47]">每个会话上限 · 1–5000 条</Text>
+                <Input class={ui.inputField} style={tabularNums} testID="limit"
+                  accessibilityLabel="每个会话上限" value={limit()} onChange={({ value }) => { limit.set(value); error.set(""); }} />
               </View>
             </View>
             <If when={range() === "custom"}>
-              <View class="gap-2">
-                <Text class="text-xs font-medium text-[#53617a]">本地时间 · 含开始，不含结束</Text>
+              <View class="gap-2.5 rounded-[10px] border border-[#ECE9E2] bg-[#FAF9F6] p-3.5" style={continuousCurve}>
+                <Text class="text-[12px] font-medium text-[#5E6575]">本地时间 · 含开始，不含结束</Text>
                 <View class="flex-row gap-4">
                   <DateTimeField id="start" label="开始" value={start()} onChange={value => { start.set(value); error.set(""); }} />
                   <DateTimeField id="end" label="结束" value={end()} onChange={value => { end.set(value); error.set(""); }} />
                 </View>
               </View>
             </If>
-            <Text class="text-xs leading-5 text-[#53617a]">{range() === "incremental"
-              ? `首次：${period(firstHours)}。之后从上次出图的位置继续，超出上限的消息留到下次。`
-              : "只总结所选时段的消息，单独记录进度，不影响继续增量。"}</Text>
+            <View class="rounded-[8px] border border-[#ECE9E2] bg-[#FAF9F6] px-3.5 py-2.5">
+              <Text class="text-[12px] leading-5 text-[#5E6575]">{range() === "incremental"
+                ? `首次：${period(firstHours)}。之后从上次出图的位置继续，超出上限的消息留到下次。`
+                : "只总结所选时段的消息，单独记录进度，不影响继续增量。"}</Text>
+            </View>
           </View>
           <If when={!p.rangeOnly}>
-          <View class="h-px bg-[#eef0f6]" />
-          <View class="gap-3">
-            <Text class="text-[13px] font-semibold text-[#14213d]">AI 服务</Text>
-            <View class="gap-1.5">
-              <Text class="text-xs font-medium text-[#53617a]">服务协议</Text>
-              <Pick id="provider" label="AI 服务协议" items={Object.entries(protocols).map(([value, item]) => ({value, title: item.title}))}
-                value={provider()} onPick={changeProtocol} />
+            <View class="h-px bg-[#ECE9E2]" />
+            <View class="gap-3.5">
+              <SectionHeading title="AI 服务" subtitle="配置仅存本机" />
+              <View class="gap-1.5">
+                <Text class="text-[13px] font-medium text-[#363B47]">服务协议</Text>
+                <Pick id="provider" label="AI 服务协议" items={Object.entries(protocols).map(([value, item]) => ({ value, title: item.title }))}
+                  value={provider()} onPick={changeProtocol} />
+              </View>
+              <View class="gap-1.5">
+                <Text class="text-[13px] font-medium text-[#363B47]">服务地址 · 含版本路径</Text>
+                <Input testID="url" value={url()} autoCorrect={false} accessibilityLabel="服务地址"
+                  class={ui.inputField}
+                  onChange={({ value }) => {
+                    if (url() !== value) {
+                      if (secret()) hint.set("服务地址已变更，请重新填写密钥。");
+                      secret.set(""); url.set(value); error.set("");
+                    }
+                  }} />
+              </View>
+              <View class="gap-1.5">
+                <Text class="text-[13px] font-medium text-[#363B47]">模型名称</Text>
+                <Input testID="model" value={model()} autoCorrect={false} accessibilityLabel="模型名称"
+                  class={ui.inputField}
+                  onChange={({ value }) => { model.set(value); error.set(""); }} />
+              </View>
+              <View class="gap-1.5">
+                <Text class="text-[13px] font-medium text-[#363B47]">API 密钥 · 保存在本机</Text>
+                <Input testID="api-key" value={secret()} masked autoCorrect={false} autoComplete="off" accessibilityLabel="API 密钥"
+                  placeholder={keyHint()} class={ui.inputField}
+                  onChange={({ value }) => { secret.set(value); hint.set(""); error.set(""); }} />
+                <If when={hint()}><Text class="text-[12px] leading-5 text-[#284B7A]">{hint()}</Text></If>
+              </View>
+              <View class="gap-2 rounded-[8px] border border-[#ECE9E2] bg-[#FAF9F6] px-3.5 py-2.5">
+                <Text class="text-[12px] leading-5 text-[#5E6575]">密钥只保存在本机应用数据，不写入项目文件，也不随分享的图片导出。</Text>
+                <If when={detail()}>
+                  <Text class="text-[12px] leading-5 text-[#5E6575]">生成时会向所选 AI 服务发送本批消息的微信昵称、文字和时间，正文不会自动脱敏；长对话可能分批发送、多次计费。更改时间、账号、服务、勾选会话或条数上限后需重新确认。</Text>
+                </If>
+                <Button testID="detail" onPress={() => detail.set(!detail())}
+                  class={`self-start ${ui.linkButton}`}>
+                  <Text class="text-[12px] font-medium text-[#284B7A]">{detail() ? "收起详情" : "查看数据处理说明"}</Text>
+                </Button>
+              </View>
             </View>
-            <View class="gap-1.5">
-              <Text class="text-xs font-medium text-[#53617a]">服务地址 · 含版本路径</Text>
-              <Input testID="url" value={url()} autoCorrect={false} accessibilityLabel="服务地址"
-                class="h-10 rounded-lg border border-[#dce1ed] px-3 text-sm text-slate-900 focus:border-indigo-400 focus-visible:ring-2 focus-visible:ring-indigo-300"
-                onChange={({value}) => {
-                  if (url() !== value) {
-                    if (secret()) hint.set("服务地址已变更，请重新填写密钥。");
-                    secret.set(""); url.set(value); error.set("");
-                  }
-                }} />
-            </View>
-            <View class="gap-1.5">
-              <Text class="text-xs font-medium text-[#53617a]">模型名称</Text>
-              <Input testID="model" value={model()} autoCorrect={false} accessibilityLabel="模型名称"
-                class="h-10 rounded-lg border border-[#dce1ed] px-3 text-sm text-slate-900 focus:border-indigo-400 focus-visible:ring-2 focus-visible:ring-indigo-300"
-                onChange={({value}) => { model.set(value); error.set(""); }} />
-            </View>
-            <View class="gap-1.5">
-              <Text class="text-xs font-medium text-[#53617a]">API 密钥 · 保存在本机</Text>
-              <Input testID="api-key" value={secret()} masked autoCorrect={false} autoComplete="off" accessibilityLabel="API 密钥"
-                placeholder={keyHint()} class="h-10 rounded-lg border border-[#dce1ed] px-3 text-sm text-slate-900 focus:border-indigo-400 focus-visible:ring-2 focus-visible:ring-indigo-300"
-                onChange={({value}) => { secret.set(value); hint.set(""); error.set(""); }} />
-              <If when={hint()}><Text class="text-xs leading-5 text-[#4556db]">{hint()}</Text></If>
-            </View>
-            <Text class="text-xs leading-5 text-[#53617a]">密钥只保存在本机应用数据，不写入项目文件，也不随分享的图片导出。</Text>
-            <If when={detail()}>
-              <Text class="text-xs leading-5 text-[#53617a]">生成时会向所选 AI 服务发送本批消息的微信昵称、文字和时间，正文不会自动脱敏；长对话可能分批发送、多次计费。更改时间、账号、服务、勾选会话或条数上限后需重新确认。</Text>
-            </If>
-            <Button testID="detail" onPress={() => detail.set(!detail())} class="self-start rounded-md px-1 py-0.5 hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-indigo-300">
-              <Text class="text-xs font-medium text-[#4556db]">{detail() ? "收起详情" : "查看数据处理说明"}</Text>
-            </Button>
-          </View>
           </If>
         </View>
       </Scroll>
-      <View class="flex-row items-center gap-3 border-t border-[#dce1ed] bg-white px-5 py-3">
-        <View class="flex-1">
-          <If when={error()}><Text class="text-xs leading-5 text-[#b42318]">{error()}</Text></If>
+      <View class="items-center border-t border-[#E3DFD7] bg-[#FFFFFF] px-6 py-3.5">
+        <View class="w-full max-w-[540px] flex-row items-center gap-3">
+          <View class="flex-1">
+            <If when={error()}><Text class="text-[12px] leading-5 text-[#B42B2B]" accessibilityLiveRegion="polite">{error()}</Text></If>
+          </View>
+          <Button testID="cancel" onPress={p.cancel} class={`h-9 px-4 ${ui.ghostButton}`} style={continuousCurve}>
+            <Text class="text-[13px] font-medium text-[#363B47]">取消</Text>
+          </Button>
+          <Button testID="apply" onPress={apply} class={`h-9 px-5 ${ui.primaryButton}`}
+            style={{ boxShadow: shadows.cta, ...continuousCurve }}>
+            <Text class="text-[13px] font-semibold text-[#FFFFFF]">保存设置</Text>
+          </Button>
         </View>
-        <Button testID="cancel" onPress={p.cancel} class="h-9 items-center rounded-lg px-4 hover:bg-slate-100 focus-visible:ring-2 focus-visible:ring-indigo-300">
-          <Text class="text-sm text-[#475569]">取消</Text>
-        </Button>
-        <Button testID="apply" class="h-9 items-center rounded-lg bg-[#4556db] px-4 hover:bg-indigo-700 focus-visible:ring-2 focus-visible:ring-indigo-300" onPress={apply}>
-          <Text class="text-sm font-semibold text-white">保存设置</Text>
-        </Button>
       </View>
     </View>
   );
