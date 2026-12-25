@@ -7,8 +7,11 @@ import json
 import re
 import socket
 import struct
+import threading
+import time
 import unicodedata
 import zlib
+from concurrent.futures import Future
 from functools import partial
 from io import BytesIO
 from urllib.parse import quote, urlsplit
@@ -229,10 +232,10 @@ def _image_parts(provider, attachments):
 
 def _request(cfg, data, prompt, images=()):
     model, key = cfg['model'], cfg['api_key']
-    headers = {'Content-Type': 'application/json'}
+    headers = {'Content-Type': 'application/json', 'Accept': 'text/event-stream'}
     if cfg['provider'] == 'gemini':
         headers['x-goog-api-key'] = key
-        path = '/models/' + quote(model.removeprefix('models/'), safe='') + ':generateContent'
+        path = '/models/' + quote(model.removeprefix('models/'), safe='') + ':streamGenerateContent?alt=sse'
         body = {
             'systemInstruction': {'parts': [{'text': prompt}]},
             'contents': [{'role': 'user', 'parts': [{'text': data}, *images]}],
@@ -240,7 +243,7 @@ def _request(cfg, data, prompt, images=()):
         }
     else:
         content = [{'type': 'text', 'text': data}, *images] if images else data
-        body = {'model': model, 'messages': [{'role': 'user', 'content': content}]}
+        body = {'model': model, 'stream': True, 'messages': [{'role': 'user', 'content': content}]}
         if cfg['provider'] == 'anthropic':
             path = '/messages'
             headers.update({'x-api-key': key, 'anthropic-version': '2023-06-01'})
@@ -253,37 +256,161 @@ def _request(cfg, data, prompt, images=()):
     return path, headers, body
 
 
-def _post(base_url, path, headers, body):
-    # 每批直连一次；不使用环境代理，不处理重定向。
-    parts = urlsplit(base_url)
+def _events(response):
+    """按 SSE 空行分帧。限制单帧大小，但不让长时间的心跳耗尽正文配额。"""
+    data = []
+    size = 0
+    while True:
+        line = response.readline(_MAX_RESPONSE + 1)
+        if not line:
+            raise ProviderError('摘要服务流式响应意外中断。')
+        if len(line) > _MAX_RESPONSE:
+            raise ProviderError('摘要服务返回内容过长。')
+        line = line.rstrip(b'\r\n')
+        if not line:
+            if data:
+                payload = b'\n'.join(data).strip()
+                if payload not in (b'', b'ping', b'[PING]', b'null', b'[]'):
+                    yield payload
+                data.clear()
+                size = 0
+        elif line.startswith(b'data:'):
+            size += len(line)
+            if size > _MAX_RESPONSE:
+                raise ProviderError('摘要服务返回内容过长。')
+            data.append(line[5:].removeprefix(b' '))
+        elif line.startswith(b'event:') and line[6:].strip() == b'error':
+            raise ProviderError('摘要服务请求失败。')
+
+
+def _deltas(provider, response):
+    """只接收可见正文；即使已拼出完整 JSON，也必须等协议正常结束。"""
+    for payload in _events(response):
+        if provider == 'openai' and payload == b'[DONE]':
+            return
+        event = json.loads(payload.decode('utf-8'))
+        if 'error' in event or event.get('type') == 'error':
+            raise ProviderError('摘要服务请求失败。')
+        if provider == 'openai':
+            for choice in event.get('choices', []):
+                if choice.get('index', 0) != 0:
+                    continue
+                if choice.get('finish_reason') not in (None, 'stop'):
+                    raise ProviderError('摘要服务未正常完成。')
+                yield (choice.get('delta') or {}).get('content')
+        elif provider == 'anthropic':
+            kind = event.get('type')
+            if kind == 'message_stop':
+                return
+            if kind == 'message_delta' and event['delta'].get('stop_reason') not in (
+                    None, 'end_turn', 'stop_sequence'):
+                raise ProviderError('摘要服务未正常完成。')
+            if kind == 'content_block_start' and event['content_block']['type'] == 'text':
+                yield event['content_block'].get('text')
+            if kind == 'content_block_delta' and event['delta']['type'] == 'text_delta':
+                yield event['delta'].get('text')
+        else:
+            for candidate in event.get('candidates', []):
+                if candidate.get('index', 0) != 0:
+                    continue
+                for part in candidate.get('content', {}).get('parts', []):
+                    if not part.get('thought'):
+                        yield part.get('text')
+                if candidate.get('finishReason') == 'STOP':
+                    return
+                if candidate.get('finishReason'):
+                    raise ProviderError('摘要服务未正常完成。')
+
+
+def _post(cfg, path, headers, body, progress):
+    # 绝对截止覆盖解析域名、连接、上传、响应头和半帧阻塞；不能用读空闲超时代替。
+    parts = urlsplit(cfg['base_url'])
     connection = http.client.HTTPSConnection if parts.scheme == 'https' else http.client.HTTPConnection
-    try:
-        conn = connection(parts.hostname, parts.port, timeout=_TIMEOUT)
+    started = time.monotonic()
+    deadline = started + _TIMEOUT
+    conn = connection(parts.hostname, parts.port, timeout=_TIMEOUT)
+    wake = threading.Event()
+    result = Future()
+    sock = None
+    chars = 0
+
+    def receive():
+        nonlocal sock, chars
+        conn.connect()
+        # getresponse 遇到 Connection: close 会移交套接字，保留引用以便截止时唤醒读取。
+        sock = conn.sock
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        sock.settimeout(None)
+        conn.request('POST', parts.path + path, _json(body).encode('utf-8'), headers)
+        response = conn.getresponse()
         try:
-            conn.request('POST', parts.path + path, _json(body).encode('utf-8'), headers)
-            response = conn.getresponse()
             if not 200 <= response.status < 300:
                 raise ProviderError('摘要服务请求失败。')
-            raw = response.read(_MAX_RESPONSE + 1)
+            chunks = []
+            size = 0
+            for text in _deltas(cfg['provider'], response):
+                if text is None or text == '':
+                    continue
+                if not isinstance(text, str):
+                    raise ValueError
+                if not chars:
+                    if not text.strip():
+                        continue
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                size += len(text.encode('utf-8'))
+                if size > _MAX_RESPONSE:
+                    raise ProviderError('摘要服务返回内容过长。')
+                chunks.append(text)
+                chars += len(text)
+                if len(chunks) == 1:
+                    wake.set()
+            return ''.join(chunks)
+        finally:
+            response.close()
+
+    def worker():
+        try:
+            result.set_result(receive())
+        except Exception as exc:
+            result.set_exception(exc)
         finally:
             conn.close()
+            wake.set()
+
+    if progress:
+        progress(0, 0)
+    threading.Thread(target=worker, daemon=True).start()
+    last = (0, 0)
+    try:
+        while True:
+            wake.clear()
+            done = result.done()
+            now = time.monotonic()
+            if not chars and now >= deadline:
+                raise TimeoutError
+            current = (chars, int(now - started))
+            if progress and current != last:
+                progress(*current)
+                last = current
+            if done:
+                return result.result()
+            # 首字后只为刷新进度唤醒，不再有业务或套接字读超时。
+            wait = None if chars else max(0, deadline - now)
+            if progress:
+                wait = 0.25 if wait is None else min(0.25, wait)
+            wake.wait(wait)
     except (TimeoutError, socket.timeout):
-        raise ProviderError('摘要服务请求超时。') from None
-    except (OSError, http.client.HTTPException, ValueError, OverflowError):
-        raise ProviderError('无法连接摘要服务。') from None
-    if len(raw) > _MAX_RESPONSE:
-        raise ProviderError('摘要服务返回内容过长。')
-    return raw
-
-
-def _extract(provider, reply):
-    if provider == 'openai':
-        return reply['choices'][0]['message']['content']
-    if provider == 'anthropic':
-        blocks = reply['content']
-        return ''.join(b['text'] for b in blocks if b.get('type') == 'text')
-    blocks = reply['candidates'][0]['content']['parts']
-    return ''.join(b['text'] for b in blocks if 'text' in b and not b.get('thought'))
+        raise ProviderError('摘要服务请求超时。' if not chars else '摘要服务流式响应意外中断。') from None
+    except (OSError, http.client.HTTPException, OverflowError):
+        raise ProviderError('摘要服务流式响应意外中断。' if chars else '无法连接摘要服务。') from None
+    finally:
+        if not result.done() and sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 _UNSAFE = re.compile(r'wxid_|@chatroom|(?:群?成员|用户|发言者)\s*#?\s*(?:[a-z](?![a-z])|[a-f0-9]{6,}|\d+)|'
@@ -300,12 +427,8 @@ def _line(value, limit):
     return text if len(text) <= limit else text[:limit - 1] + '…'
 
 
-def _ask(cfg, prompt, data, *, images=()):
-    raw = _post(cfg['base_url'], *_request(cfg, _json(data), prompt, images))
-    text = _extract(cfg['provider'], json.loads(raw.decode('utf-8')))
-    if not isinstance(text, str):
-        raise ValueError
-    text = text.strip()
+def _ask(cfg, prompt, data, *, images=(), progress=None):
+    text = _post(cfg, *_request(cfg, _json(data), prompt, images), progress).strip()
     fence = re.fullmatch(r'```(?:json)?\s*(.*?)```', text, re.I | re.S)
     response = json.loads(fence.group(1) if fence else text)
     if not isinstance(response, dict):
@@ -363,7 +486,7 @@ def _rounds(data, batch):
     return result
 
 
-def summarize(config: dict, messages: list, *, attachments=None) -> dict:
+def summarize(config: dict, messages: list, *, attachments=None, progress=None) -> dict:
     """按先后顺序保留每轮问答，不把隔了别的话题才重新提起的讨论归并。"""
     cfg = normalize_config(config)
     prompt = _PROMPT + _context(config.get('is_group'))
@@ -375,13 +498,14 @@ def summarize(config: dict, messages: list, *, attachments=None) -> dict:
     topics = []
     overview = []
     try:
-        for batch in _batches(_rows(messages)):
+        for number, batch in enumerate(_batches(_rows(messages)), 1):
+            request = partial(ask, progress=partial(progress, number)) if progress else ask
             if topics:
                 previous = {k: topics[-1][k] for k in ('title', 'focus', 'conclusion')}
-                reply = ask(cfg, prompt + _CONTINUE,
-                            dict(previous=previous, overview=overview, messages=batch))
+                reply = request(cfg, prompt + _CONTINUE,
+                                dict(previous=previous, overview=overview, messages=batch))
             else:
-                reply = ask(cfg, prompt, batch)
+                reply = request(cfg, prompt, batch)
             overview = _overview(reply)
             rounds = _rounds(reply, batch)
             # 不重写已经校验过的发言。仅允许拼接上一批末尾和这一批开头的同一轮。

@@ -355,6 +355,12 @@ class DigestLiveTest(unittest.TestCase):
                      '仅在显式开启的 macOS 原生窗口测试中运行')
 class NativeWindowTest(unittest.TestCase):
     def test_refresh_from_window(self):
+        self.check_window(http=False)
+
+    def test_stream_from_loopback_api(self):
+        self.check_window(http=True)
+
+    def check_window(self, http):
         """真实 TSX 和子进程，消息源及摘要服务均用合成数据。"""
         import threading
         import time
@@ -371,9 +377,9 @@ class NativeWindowTest(unittest.TestCase):
             # 首次打开空群。只在第二次取列表（第一次点击生成）时才交付第一条消息。
             if query['op'] == 'chats':
                 refreshed += 1
-                if refreshed in (2, 3):
+                if refreshed in (2, 3, 5):
                     reader.add('新消息%d' % (refreshed - 1), refreshed - 1, stamp=int(time.time()))
-                if refreshed == 5:
+                if refreshed == 6:
                     raise digest_live.LiveError('读取中断。')
             return original(query)
 
@@ -388,12 +394,23 @@ class NativeWindowTest(unittest.TestCase):
                 summary = dict(overview=['改到室内。'], topics=[dict(start=1, title='市集地点',
                                focus='下雨了怎么办？', views=[dict(source=1, text='提议改到室内。')],
                                conclusion='')])
-                body = json.dumps({'choices': [{'message': {'content': json.dumps(summary)}}]}).encode()
+                if not payload.get('stream'):
+                    return self.send_error(400)
                 self.send_response(200)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(body)))
+                self.send_header('Content-Type', 'text/event-stream')
                 self.end_headers()
-                self.wfile.write(body)
+                first = len(replies) == 1
+                self.wfile.write(b': ping\n\n')
+                if first:
+                    time.sleep(1.4)
+                text = json.dumps(summary, ensure_ascii=False)
+                for part in [text[:3], text[3:]]:
+                    data = json.dumps({'choices': [{'delta': {'content': part}}]})
+                    self.wfile.write(('data: ' + data + '\n\n').encode())
+                    if first:
+                        time.sleep(0.8)
+                if len(replies) != 3:
+                    self.wfile.write(b'data: [DONE]\n\n')
 
         with tempfile.TemporaryDirectory(dir=ROOT) as folder, HTTPServer(('127.0.0.1', 0), FakeProvider) as httpd, \
                 digest_session.connected(source, directory=folder) as link:
@@ -425,6 +442,10 @@ if (app.shows('id:poster')) throw Error('取消确认不应生成小报');
 await app.press('id:generate');
 await app.waitFor('id:yes');
 await app.press('id:yes');
+await app.waitUntil(() => app.texts().some(t => t.includes('等待首字 · 0 字 · 耗时 1 秒')), {timeout: 6000});
+await app.waitUntil(() => app.texts().some(t => t.includes('生成中 · 3 字')), {timeout: 3000});
+await app.waitUntil(() => app.texts().some(t => /生成中 · [0-9]{2,} 字/.test(t)), {timeout: 3000});
+if (app.enabled('id:generate')) throw Error('流未结束，不应提前完成');
 await app.waitFor('id:poster', {timeout: 10000});
 await app.waitUntil(() => app.enabled('id:generate'), {timeout: 10000});
 await app.press('id:generate');
@@ -433,20 +454,37 @@ await app.waitFor('text:已生成 · 1 条');
 await app.press('id:generate');
 await app.waitFor('text:1 个无新增', {timeout: 10000});
 await app.press('id:generate');
+await app.waitUntil(() => app.texts().some(t => t.includes('摘要生成中断')), {timeout: 10000});
+if (app.shows('id:poster')) throw Error('断流不能显示小报');
+await app.press('id:generate');
 await app.waitFor('text:刷新微信失败，已停止：读取中断。', {timeout: 10000});
 if (app.shows('id:poster')) throw Error('刷新失败不能显示旧图');
 '''.replace('PORT', str(httpd.server_port))
+            env.pop('WECHATCLI_DIGEST_API', None)
+            api = None
             try:
+                if http:
+                    api = subprocess.Popen([sys.executable, '-B', '-c',
+                                            'from wechatcli.digest import serve; serve(0)'],
+                                           cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+                    url = api.stdout.readline().strip().split('：')[-1]
+                    self.assertTrue(url.startswith('http://127.0.0.1:'))
+                    env['WECHATCLI_DIGEST_API'] = url
                 proc = subprocess.run(['nsh', 'test', 'desktop/App.tsx', '--target', 'macos',
                                        '--headless', '--offline'], cwd=ROOT, env=env,
                                       # 冷启动需编译 nsh-design 和 macOS 宿主；界面步骤仍各自限时。
                                       input=steps, text=True, capture_output=True, timeout=600)
                 self.assertEqual(proc.returncode, 0, (proc.stdout + proc.stderr)[-1200:])
             finally:
+                if api:
+                    import signal
+                    api.send_signal(signal.SIGINT)
+                    api.wait(timeout=5)
+                    api.stdout.close()
                 httpd.shutdown()
                 thread.join(timeout=2)
-            self.assertEqual(replies, [[('小禾', '新消息1')], [('小禾', '新消息2')]])
-            self.assertEqual(refreshed, 5)
+            self.assertEqual(replies, [[('小禾', '新消息1')], [('小禾', '新消息2')], [('小禾', '新消息4')]])
+            self.assertEqual(refreshed, 6)
             self.assertFalse(any(OTHER in item for item in reader.calls))
             self.assertFalse((Path(folder) / 'missing.db').exists())
             with closing(sqlite3.connect(state / 'reports.db')) as db:

@@ -402,7 +402,10 @@ function Desk() {
       try {
         const previous = exampleReports.get(exampleKey(chat.id));
         const item: Result = demo() && previous ? { status: "empty", more: false, report: previous } :
-          await generate(a, chat.id, config(), key(), now, images);
+          await generate(a, chat.id, config(), key(), now, images, ({ batch, chars, seconds }) => {
+            const stage = chars ? "生成中" : "等待首字";
+            busy.set(`${stage} · ${chars} 字 · 耗时 ${seconds} 秒 · 第 ${batch} 批 · ${i + 1} / ${targets.length} ${chat.name}`);
+          });
         if (linked && item.updated) stamp.set(item.updated);
         if (item.status === "created") created++;
         else if (item.status === "empty") empty++;
@@ -421,7 +424,9 @@ function Desk() {
       } catch (e) {
         failed++;
         const withImages = images.length > 0;
-        const note = withImages && !(e instanceof RequestTooLarge) ? "带图生成失败，请检查服务是否支持图片。" : message(e);
+        const detail = message(e);
+        const note = withImages && !(e instanceof RequestTooLarge) && !/等待首字超时|摘要生成中断/.test(detail)
+          ? "带图生成失败，请检查服务是否支持图片。" : detail;
         results.update(list => [...list, { id: chat.id, name: chat.name, note, failed: true, withImages }]);
       }
       progress.set(Math.round(((i + 1) / targets.length) * 100));
