@@ -6,6 +6,7 @@
   "singleInstance": true,
   "capabilities": {
     "windows": true,
+    "application": true,
     "fs": {
       "write": [
         "${pluginDir}/.nsh"

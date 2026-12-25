@@ -273,7 +273,8 @@ def _generate(req, state, scope, name, previous, rows):
     more = len(rows) > limit
     rows = rows[:limit]
     config = dict(req['config'], is_group=chat.endswith('@chatroom'))
-    summary = digest_providers.summarize(config, _messages(rows, chat, name))
+    options = {'attachments': req['attachments']} if 'attachments' in req else {}
+    summary = digest_providers.summarize(config, _messages(rows, chat, name), **options)
     times = [r['create_time'] for r in rows]
     last = rows[-1]
     row = _render(name, chat.endswith('@chatroom'), min(times), max(times),
@@ -284,7 +285,10 @@ def _generate(req, state, scope, name, previous, rows):
                 :count, :width, :height, :png)''',
         dict(row, account=scope, chat=chat, sort_seq=last['sort_seq'],
              shard=last['shard'], local_id=last['local_id']))
-    return dict(status='created', more=more, report=_report(row))
+    result = dict(status='created', more=more, report=_report(row))
+    if options:
+        result['images_sent'] = len(req['attachments'])
+    return result
 
 
 def _live(req, directory, read):
@@ -322,6 +326,21 @@ def _live(req, directory, read):
 def _run(req, directory, read):
     _require(isinstance(req, dict))
     op = req.get('op')
+    if 'attachments' in req or 'images_confirmed' in req:
+        images = req.get('attachments')
+        _require(op == 'generate' and req.get('images_confirmed') is True
+                 and ':demo:' not in (req.get('account'), req.get('path'))
+                 and isinstance(images, list) and 1 <= len(images) <= 3)
+        decoded = []
+        for item in images:
+            _require(isinstance(item, str) and 0 < len(item) <= 2796204)
+            try:
+                raw = base64.b64decode(item, validate=True)
+            except ValueError:
+                raise _RequestError('截图编码无效，请重新选择。') from None
+            _require(0 < len(raw) <= 2 * 1024 * 1024)
+            decoded.append(raw)
+        req = dict(req, attachments=decoded)
     if op == 'live_accounts':
         return _live(req, directory, read)
     if op == 'accounts':
@@ -422,7 +441,7 @@ def serve(port=8756):
                 length = int(self.headers.get('Content-Length', ''))
             except ValueError:
                 return self._reply(400, {'ok': False, 'error': '无法处理请求数据。'})
-            if not 0 < length <= 4 * 1024 * 1024:
+            if not 0 < length <= 9 * 1024 * 1024:
                 return self._reply(413, {'ok': False, 'error': '请求数据无效或过大。'})
             try:
                 request = json.loads(self.rfile.read(length))

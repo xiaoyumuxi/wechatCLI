@@ -1,5 +1,6 @@
 """单会话对话小报：只使用调用方给出的内容和系统字体，在内存中排版。"""
 
+import re
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -17,8 +18,12 @@ _MUTED = '#53617a'
 _RULE = '#dce1ed'
 _TINT = '#e9edff'
 _PAPER = '#fffefa'
-_LEFT, _RIGHT = 76, 1004
+_WIDTH = 1080
+_LEFT, _RIGHT = 44, _WIDTH - 44
+_INSET = 24
 _MAX_HEIGHT = 64000
+_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 12_000_000
 _FONTS = (
     ('/System/Library/Fonts/PingFang.ttc', 0),
     ('/System/Library/Fonts/Supplemental/PingFang.ttc', 0),
@@ -111,6 +116,36 @@ def _field(value, *, optional=False):
     return value.strip()
 
 
+def _heading(topic):
+    title = _field(topic['title']).rstrip('：:').strip()
+    focus = _field(topic['focus'])
+    for prefix in (title + '：', title + ':'):
+        if focus.startswith(prefix):
+            focus = focus[len(prefix):].strip()
+            break
+    if not title or not focus:
+        raise PosterError('请检查小报中的文字内容。')
+    conclusion = _field(topic['conclusion'], optional=True)
+    conclusion = re.sub(r'^(?:结论|结果|进展)\s*[：:]\s*', '', conclusion)
+
+    # 只合并完整的重复句，不按子串删减，保留否定、条件和问句的差异。
+    def key(sentence):
+        return ' '.join(sentence.split()).rstrip('。.;；！!')
+
+    boundary = r'(?<=[。！？!?；;])'
+    seen = {key(part) for part in re.split(boundary, focus)}
+    seen.update(('', key(title), '无', '暂无', '无结论', '暂无结论', '无明确结论', '暂无明确结论'))
+    extra = []
+    for part in re.split(boundary, conclusion):
+        if key(part) not in seen:
+            extra.append(part.strip())
+            seen.add(key(part))
+    if extra:
+        separator = '' if focus[-1] in '。！？!?；;，,：:.' else '；'
+        focus += separator + ''.join(extra)
+    return f'{title}：{focus}'
+
+
 def _draw_mark(image):
     # 按品牌标的 36 × 36 坐标绘制双气泡，缩小后边缘更平滑。
     mark = Image.new('RGB', (288, 288), _PAPER)
@@ -124,7 +159,43 @@ def _draw_mark(image):
     image.paste(mark.resize((72, 72), Image.Resampling.LANCZOS), (_LEFT, 60))
 
 
-def _render(name, start, end, count, summary, is_group):
+def _fit(image, width, height):
+    scale = min(width / image.width, height / image.height)
+    size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def _illustration_rows(items):
+    if not isinstance(items, list):
+        return
+    width = _RIGHT - _LEFT - 2 * _INSET
+    gap = 16
+    photos, seen = [], set()
+    for data in items:
+        if not isinstance(data, bytes) or not 0 < len(data) <= _MAX_IMAGE_BYTES or data in seen:
+            continue
+        seen.add(data)
+        try:
+            with Image.open(BytesIO(data), formats=('PNG', 'JPEG')) as source:
+                if source.width * source.height > _MAX_IMAGE_PIXELS:
+                    continue
+                photos.append(_fit(source.convert('RGBA'), width, 560))
+        except (OSError, ValueError, SyntaxError, OverflowError, Image.DecompressionBombError):
+            continue
+        if len(photos) == 3:
+            break
+
+    if len(photos) in (1, 3):
+        photo = photos.pop(0)
+        yield [((_WIDTH - photo.width) // 2, photo)]
+    if photos:
+        cell = (width - gap) // 2
+        pair = [_fit(photo, cell, 300) for photo in photos]
+        yield [(_LEFT + _INSET + i * (cell + gap) + (cell - photo.width) // 2, photo)
+               for i, photo in enumerate(pair)]
+
+
+def _render(name, start, end, count, summary, is_group, illustrations):
     overview, topics = summary['overview'], summary['topics']
     if not isinstance(overview, list) or not 1 <= len(overview) <= 4:
         raise PosterError('整体概览应有 1 至 4 条。')
@@ -138,7 +209,7 @@ def _render(name, start, end, count, summary, is_group):
     topic_font = base.font_variant(size=42)
 
     # 先记录实际墨迹位置，再按末行分配一张长图，不为可选内容预留空栏。
-    texts, rules, bars = [], [], []
+    texts, rules, bars, pictures = [], [], [], []
 
     def text(x, center, value, font, color=_INK, stroke=0):
         if center > _MAX_HEIGHT:
@@ -148,21 +219,21 @@ def _render(name, start, end, count, summary, is_group):
         texts.append((xy, value, font, color, stroke))
         return x + right - left
 
-    def paragraph(y, value, prefix='', *, color=_INK):
-        x = _LEFT + 40
+    def paragraph(y, value, prefix):
+        x = _LEFT + _INSET
         width = _RIGHT - x
         if prefix:
             for line in _wrap(prefix + '：', base, width):
-                x = text(_LEFT + 40, y + 29, line, base, _ACCENT, 1) + 6
+                x = text(_LEFT + _INSET, y + 29, line, base, _ACCENT, 1) + 6
                 y += 58
             if _RIGHT - x >= 2 * base.size:
                 y -= 58
             else:
-                x = _LEFT + 40
+                x = _LEFT + _INSET
         for line in _wrap(value, base, width, _RIGHT - x):
             if line:
-                text(x, y + 29, line, base, color)
-            x = _LEFT + 40
+                text(x, y + 29, line, base)
+            x = _LEFT + _INSET
             y += 58
         return y + 12
 
@@ -184,55 +255,71 @@ def _render(name, start, end, count, summary, is_group):
     text(total_x, y + 22, total, label, _ACCENT, 1)
     y += 44
 
-    card_top = y + 36
-    text(_LEFT + 96, card_top + 48, '整体概览', label, _TINT, 1)
-    y = card_top + 88
-    for item in overview:
-        for line in _wrap(_field(item), topic_font, _RIGHT - _LEFT - 88):
-            text(_LEFT + 44, y + 34, line, topic_font, '#ffffff', 1)
-            y += 68
-        y += 12
-    card = (_LEFT, card_top, _RIGHT, y + 22)
-    y = card[3] + 48
+    card_top = y + 28
+    y = card_top + 24
+    for item in dict.fromkeys(_field(item) for item in overview):
+        for line in _wrap(item, base, _RIGHT - _LEFT - 2 * _INSET):
+            text(_LEFT + _INSET, y + 27, line, base, '#ffffff', 1)
+            y += 54
+        y += 6
+    card = (_LEFT, card_top, _RIGHT, y + 18)
+    y = card[3] + 36
 
     # 每个元素都是新一轮；同题重提或同一人追问也按输入顺序逐条排版。
     for number, topic in enumerate(topics, 1):
         if number > 1:
             rules.append(y + 22)
             y += 54
-        bars.append((_LEFT, y + 10, _LEFT + 8, y + 54))
-        heading = f"第 {number} 轮 · {_field(topic['title'])}"
-        for line in _wrap(heading, topic_font, _RIGHT - _LEFT - 40):
-            text(_LEFT + 40, y + 32, line, topic_font, stroke=1)
-            y += 64
+        meta = f'第 {number} 轮'
         period = _field(topic.get('time', ''), optional=True)
-        for line in _wrap(period, label, _RIGHT - _LEFT - 40):
-            text(_LEFT + 40, y + 22, line, label, _MUTED)
+        if period:
+            meta += ' · ' + period
+        for line in _wrap(meta, label, _RIGHT - _LEFT - _INSET):
+            text(_LEFT + _INSET, y + 22, line, label, _MUTED)
             y += 44
-        y = paragraph(y + 8, _field(topic['focus']), color=_MUTED)
+        y += 6
+        bars.append((_LEFT, y + 10, _LEFT + 8, y + 54))
+        heading = _heading(topic)
+        width = _RIGHT - _LEFT - _INSET
+        lines = _wrap(heading, topic_font, width)
+        # 末行只剩几个字时，优先让完整的进展句另起一行。
+        if len(lines) > 1 and len(lines[-1]) <= 4:
+            previous = lines[-2]
+            cut = max(previous.rfind(mark) for mark in '。！？；') + 1
+            tail = previous[cut:] + lines[-1]
+            if 0 < cut < len(previous) and heading.endswith(tail) and _width(tail, topic_font, 1) <= width:
+                lines[-2:] = [previous[:cut], tail]
+        for line in lines:
+            text(_LEFT + _INSET, y + 32, line, topic_font, stroke=1)
+            y += 64
+        y += 12
+        if illustrations:
+            for row in _illustration_rows(illustrations.get(number)):
+                row_height = max(photo.height for _, photo in row)
+                for x, photo in row:
+                    pictures.append(((x, y + (row_height - photo.height) // 2), photo))
+                y += row_height + 16
         views = topic['views']
         if not isinstance(views, list):
             raise PosterError('发言应为列表。')
         for view in views:
             speaker = _field(view['name'], optional=True)
             y = paragraph(y, _field(view['text']), speaker)
-        conclusion = _field(topic['conclusion'], optional=True)
-        if conclusion:
-            y = paragraph(y, conclusion, color=_MUTED)
 
     height = y + 58
     if height > _MAX_HEIGHT:
         raise PosterError('内容过长，请缩短总结后重试。')
-    image = Image.new('RGB', (1080, height), _PAPER)
+    image = Image.new('RGB', (_WIDTH, height), _PAPER)
     draw = ImageDraw.Draw(image)
     _draw_mark(image)
     draw.rounded_rectangle(badge, 29, fill=_TINT)
     draw.rounded_rectangle(card, 32, fill=_ACCENT)
-    draw.rounded_rectangle((_LEFT + 44, card_top + 44, _LEFT + 82, card_top + 52), 4, fill=_TINT)
     for box in bars:
         draw.rounded_rectangle(box, 4, fill=_ACCENT)
     for y in rules:
         draw.line((_LEFT, y, _RIGHT, y), fill=_RULE, width=2)
+    for xy, photo in pictures:
+        image.paste(photo, xy, photo)
     for xy, value, font, color, stroke in texts:
         draw.text(xy, value, font=font, fill=color, stroke_width=stroke)
     output = BytesIO()
@@ -240,12 +327,16 @@ def _render(name, start, end, count, summary, is_group):
     return output.getvalue()
 
 
-def render_png(chat_name: str, start: int, end: int, count: int, summary: dict, *, is_group: bool) -> bytes:
-    """将一个会话的总结渲染为独立 PNG，时间戳按本地时区显示。"""
+def render_png(chat_name: str, start: int, end: int, count: int, summary: dict, *,
+               is_group: bool, illustrations: dict = None) -> bytes:
+    """时间按本地时区显示。illustrations 按从 1 开始的轮次提供 PNG/JPEG 字节列表。
+
+    每轮取前三张不重复的有效图片，单张上限 8 MiB、1200 万像素。
+    """
     try:
         if not all(type(n) is int for n in (start, end, count)) or end < start or not 0 <= count < 10**12:
             raise PosterError('请检查时间范围和消息条数。')
-        return _render(chat_name, start, end, count, summary, is_group)
+        return _render(chat_name, start, end, count, summary, is_group, illustrations)
     except PosterError:
         raise
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError, RuntimeError):
