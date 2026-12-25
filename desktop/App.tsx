@@ -2,7 +2,7 @@
  * 对话小报桌面端主界面（NSH 0.11.0 TSX）。
  * 遵循「素笺·墨韵」Editorial Paper & Ink 视觉规范，保持实时/离线读取契约、独立游标、本机密钥持久化与手动参考截图流程。
  */
-import { batch, computed, effect, Image, keymap, List, mount, Scroll, signal, Storage, Text, View, type InputRef } from "nsh";
+import { batch, Clipboard, computed, effect, Image, keymap, List, mount, Scroll, signal, Storage, Text, View, type InputRef } from "nsh";
 import { Button, Checkbox, Dialog, Input, Progress } from "nsh/base";
 import { FileDialog, Menu, Window } from "nsh/desktop";
 import { Options, Pick, rangeTitle } from "./Controls";
@@ -448,6 +448,17 @@ function Desk() {
     try { await generateBatch(a, targets); }
     finally { generating.set(false); progress.set(undefined); busy.set(""); }
   }
+  async function copyPoster() {
+    const image = poster();
+    if (!image || locked() || editing()) return;
+    busy.set("复制图片…");
+    try {
+      await Clipboard.writeImage("data:image/png;base64," + image.png);
+      say("已复制整张小报，可直接粘贴。", "ok");
+    } catch {
+      say("复制图片失败，请改用「保存 PNG」。", "error");
+    } finally { busy.set(""); }
+  }
   async function save() {
     const image = poster();
     if (!image || locked()) return;
@@ -487,6 +498,7 @@ function Desk() {
           onSelect: () => { if (editing()) editing.set(false); else if (!locked()) openSettings(); } },
         { label: "生成小报", shortcut: "mod+enter", disabled: editingNow || !idle || !hasSelection, onSelect: () => begin() },
         { type: "separator" },
+        { label: "复制图片", shortcut: "mod+shift+c", disabled: editingNow || !idle || !hasPoster, onSelect: () => void copyPoster() },
         { label: "保存 PNG", shortcut: "mod+s", disabled: editingNow || !idle || !hasPoster, onSelect: () => void save() },
         { label: "上一张", shortcut: "mod+left", disabled: editingNow || !idle || !hasResults || current() <= 0, onSelect: () => void show(current() - 1) },
         { label: "下一张", shortcut: "mod+right", disabled: editingNow || !idle || !hasResults || current() >= results().length - 1, onSelect: () => void show(current() + 1) },
@@ -819,7 +831,7 @@ function Desk() {
               </If>
             }>
               {/* 长图阅读工具条 */}
-              <View class="h-[56px] flex-row items-center gap-3 border-b border-[#E3DFD7] bg-[#FFFFFF] px-5">
+              <View class="h-[56px] flex-row items-center gap-2 border-b border-[#E3DFD7] bg-[#FFFFFF] px-3">
                 <View class="flex-1 gap-0.5">
                   <Text class="truncate text-[14px] font-semibold text-[#181B22]">{active()?.name}</Text>
                   <Text class="truncate text-[12px] text-[#5E6575]" style={tabularNums}>
@@ -846,6 +858,10 @@ function Desk() {
                     <Text class="text-[13px] font-medium text-[#363B47]">{zoom() ? "适应窗口" : "放大预览"}</Text>
                   </Button>
                 </If>
+                <Button testID="copy-poster" accessibilityLabel="复制整张小报到剪贴板" onPress={copyPoster}
+                  disabled={locked() || !poster()} class={`h-8 px-2.5 ${ui.softAccentButton}`} style={continuousCurve}>
+                  <Text class="text-[13px] font-semibold text-[#284B7A]">复制图片</Text>
+                </Button>
                 <Button testID="save" onPress={save} disabled={locked() || !poster()}
                   class={`h-8 px-3 ${ui.softAccentButton}`} style={continuousCurve}>
                   <Image src={downloadIcon} class="size-[15px]" accessible={false} style={{ tintColor: colors.accent }} />

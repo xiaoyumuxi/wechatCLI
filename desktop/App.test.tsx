@@ -38,6 +38,8 @@ test("应用菜单快捷键开关设置、生成和翻页", async () => {
   await app.keyboard.press("mod+enter");
   await app.waitUntil(() => app.enabled("id:generate"), { timeout: 10000 });
   expect(app.texts()).toContain("1 / 2");
+  await app.keyboard.press("mod+shift+c");
+  await app.waitFor("text:已复制整张小报，可直接粘贴。");
   await app.keyboard.press("mod+right");
   await app.waitUntil(() => app.texts().includes("2 / 2"), { timeout: 5000 });
   await app.keyboard.press("mod+left");
@@ -191,6 +193,10 @@ test("最小窗口可调整范围，放大翻页后恢复会话栏", async () =>
   expect(app.texts()).toContain("最近 3 天");
   await app.press("id:generate");
   await app.waitUntil(() => app.enabled("id:generate"), { timeout: 10000 });
+  expect(app.layout("id:copy-poster")?.clipped).toBe(false);
+  expect(app.layout("id:save")?.clipped).toBe(false);
+  await app.press("id:copy-poster");
+  await app.waitFor("text:已复制整张小报，可直接粘贴。");
   const width = app.layout("id:poster")!.width;
   await app.press("id:zoom");
   expect(app.layout("id:poster")!.width > width).toBe(true);
