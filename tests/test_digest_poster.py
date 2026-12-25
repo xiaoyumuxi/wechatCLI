@@ -50,7 +50,7 @@ def _drawn(*args, **kwargs):
 
 
 def _colors(image):
-    return {rgb: n for n, rgb in image.getcolors(4096)}
+    return {rgb: n for n, rgb in image.getcolors(65536)}
 
 
 class PosterTests(unittest.TestCase):
@@ -128,26 +128,34 @@ class PosterTests(unittest.TestCase):
             self.assertEqual(image.width, 1080)
             image.verify()
         with Image.open(BytesIO(png)) as image:
-            paper, blue = (255, 254, 250), (69, 86, 219)
-            self.assertEqual(image.getpixel((0, 0)), paper)
-            # 双气泡的后层、前层和两条白色横线。
-            self.assertEqual(image.getpixel((52, 84)), (169, 181, 255))
-            self.assertEqual(image.getpixel((74, 98)), blue)
-            for y in (92, 104):
-                self.assertGreater(min(image.getpixel((80, y))), 245)  # 缩放后的白色笔画
+            paper = (252, 251, 248)
+            accent = (40, 75, 122)
+            warm = (196, 123, 80)
+            # 顶部杂志刊头色带：左侧群青墨蓝，右侧暖赭点睛，色带下方为暖白道林纸底。
+            self.assertEqual(image.getpixel((0, 0)), accent)
+            self.assertEqual(image.getpixel((1079, 0)), warm)
+            self.assertEqual(image.getpixel((0, 24)), paper)
+            # 品牌标区域含群青渐变底板、纸白气泡与暖赭眉标（允许抗锯齿微差）。
+            mark_colors = _colors(image.crop((56, 48, 120, 112)))
+            for target in (accent, warm, paper):
+                self.assertTrue(
+                    any(max(abs(a - b) for a, b in zip(rgb, target)) <= 12 for rgb in mark_colors),
+                    target,
+                )
             colors = _colors(image)
-            self.assertGreater(colors[blue], 100000)
-            for rgb in ((20, 33, 61), (83, 97, 122), (233, 237, 255)):
+            self.assertGreater(colors[accent], 100000)
+            for rgb in ((24, 27, 34), (54, 59, 71), (94, 101, 117), (235, 241, 248), warm):
                 self.assertIn(rgb, colors)
-            for orange in ((173, 73, 40), (208, 96, 53), (250, 233, 223)):
-                self.assertNotIn(orange, colors)
+            # 已彻底告别旧版电光紫蓝与更早的暖橙色板。
+            for legacy in ((69, 86, 219), (173, 73, 40), (208, 96, 53), (250, 233, 223)):
+                self.assertNotIn(legacy, colors)
             for value, box, _ in runs:
                 if value in _SUMMARY['overview']:
-                    self.assertEqual(image.getpixel((900, box[1])), blue)
+                    self.assertEqual(image.getpixel((960, box[1])), accent)
                     foreground = (255, 255, 255)
                     self.assertGreater(_colors(image.crop(box)).get(foreground, 0), 100)
                 if value == '阿榆：':
-                    self.assertIn(blue, _colors(image.crop(box)))
+                    self.assertIn(accent, _colors(image.crop(box)))
 
     def test_visible_fields(self):
         summary = dict(_SUMMARY, account='虚构账号', other='别的聊天室', headline='旧头条',
@@ -155,10 +163,10 @@ class PosterTests(unittest.TestCase):
         png, runs = _drawn(summary)
         self.assertEqual(png, _png())
         fields = [value for value, _, _ in runs]
-        for value in ('对话小报', '群聊', '月球观星社', '42 条消息',
+        for value in ('对话小报', '群聊', '月球观星社', '42 条消息', '核心导读',
                       poster._period(_START, _END), *_SUMMARY['overview'],
                       '第 1 轮', '月面观测：哪里能看清环形山？先到东坡看月亮。',
-                      '阿榆：', '东坡视野开阔。', '西坡风小。'):
+                      '阿榆：', '东坡视野开阔。', '西坡风小。', '共 1 轮 · 整理自选定对话'):
             self.assertIn(value, fields)
         for value in ('待办', '虚构账号', '别的聊天室', '私聊', '一句话结论', '话题要点', '重点发言',
                       '焦点：', '讨论焦点', '结果：',
@@ -166,13 +174,28 @@ class PosterTests(unittest.TestCase):
             self.assertNotIn(value, ''.join(fields))
         _, speaker, emphasis = runs[fields.index('阿榆：')]
         _, body, normal = runs[fields.index('东坡视野开阔。')]
-        self.assertEqual(emphasis['fill'], '#4556db')
-        self.assertEqual(normal['fill'], '#14213d')
-        self.assertGreater(emphasis['stroke_width'], normal['stroke_width'])
+        self.assertEqual(emphasis['fill'], '#284B7A')
+        self.assertEqual(normal['fill'], '#363B47')
+        # 发言人使用更重的真实字重（或无多字重字体时使用描边加粗），确保层级分明。
+        distinct_weight = (emphasis['font'].getname() != normal['font'].getname()
+                           or emphasis['stroke_width'] > normal['stroke_width'])
+        self.assertTrue(distinct_weight)
         self.assertGreaterEqual(normal['font'].size, 36)
         self.assertLess(speaker[2], body[0])
         self.assertLess(abs((speaker[1] + speaker[3]) - (body[1] + body[3])), 3)
         self.assertEqual(fields[fields.index('西坡风小。') - 1], '东坡视野开阔。')
+
+    def test_heading_punctuation_no_collision(self):
+        for title, focus, expected in (
+            ('雨天还骑吗？', '周六早上七点再看雷达图。', '雨天还骑吗？ 周六早上七点再看雷达图。'),
+            ('太棒了！', '页面实付款已修复。', '太棒了！ 页面实付款已修复。'),
+            ('路线确认：', '沿江绿道往返。', '路线确认：沿江绿道往返。'),
+        ):
+            with self.subTest(title=title):
+                heading = poster._heading({'title': title, 'focus': focus, 'conclusion': ''})
+                self.assertEqual(heading, expected)
+                self.assertNotIn('？：', heading)
+                self.assertNotIn('！：', heading)
 
     def test_rounds_and_replies_in_reading_order(self):
         topics = [
@@ -191,21 +214,24 @@ class PosterTests(unittest.TestCase):
         ]
         _, runs = _drawn(dict(_SUMMARY, topics=topics))
         fields = [value for value, _, _ in runs]
-        body = runs[fields.index('第 1 轮'):]
+        body = runs[fields.index('第 1 轮'):-2]
         self.assertEqual([value for value, _, _ in body], [
             '第 1 轮', '月面观测：哪里能看清环形山？',
             '阿榆：', '东坡视野开阔。', '小满：', '那边风大吗？',
             '阿榆：', '山顶风大。', '阿榆：', '半山有挡风墙。',
-            '第 2 轮 · 23:53–23:59', '器材：谁带脚架？小满带脚架。', '小满：', '我有折叠脚架。',
+            '第 2 轮', '23:53–23:59', '器材：谁带脚架？小满带脚架。', '小满：', '我有折叠脚架。',
             '第 3 轮', '月面观测：半山能看到月亮吗？',
             '小满：', '树会挡住视线吗？', '阿榆：', '还没去过，不确定。',
         ])
-        for (value, box, style), (_, following, _) in zip(body, body[1:]):
+        for (value, box, style), (next_value, following, _) in zip(body, body[1:]):
             if value.endswith('：'):
                 self.assertLess(box[2], following[0])
                 self.assertLess(abs(sum(box[1::2]) - sum(following[1::2])), 3)
                 if value in ('小满：', '阿榆：'):
-                    self.assertEqual(style['fill'], '#4556db')
+                    self.assertEqual(style['fill'], '#284B7A')
+            elif value == '第 2 轮' and next_value == '23:53–23:59':
+                self.assertLess(box[2], following[0])
+                self.assertLess(abs(sum(box[1::2]) - sum(following[1::2])), 6)
             else:
                 self.assertLess(box[3], following[1])
 
@@ -217,7 +243,17 @@ class PosterTests(unittest.TestCase):
         self.assertNotIn('群聊', fields)
         self.assertNotIn('重点发言', ''.join(fields))
         self.assertNotIn('结果', ''.join(fields))
+        self.assertEqual(fields[-3], '月面观测：' + topic['focus'])
+        self.assertEqual(fields[-2:], ['对话小报', '共 1 轮 · 整理自选定对话'])
+        with Image.open(BytesIO(png)) as image:
+            self.assertLess(image.height - runs[-1][1][3], 120)
+
+    def test_optional_watermark_off(self):
+        topic = dict(_TOPIC, views=[], conclusion='')
+        png, runs = _drawn({'overview': ['讨论观测地点。'], 'topics': [topic]}, group=False, watermark=False)
+        fields = [value for value, _, _ in runs]
         self.assertEqual(fields[-1], '月面观测：' + topic['focus'])
+        self.assertNotIn('整理自选定对话', ''.join(fields))
         with Image.open(BytesIO(png)) as image:
             self.assertLess(image.height - runs[-1][1][3], 120)
 
@@ -242,21 +278,25 @@ class PosterTests(unittest.TestCase):
             lines = poster._wrap(value, font, 848)
             self.assertEqual(''.join(lines), value)
             for line in lines:
-                left, _, right, _ = font.getbbox(line, stroke_width=1)
+                left, _, right, _ = font.getbbox(line, stroke_width=0)
                 self.assertLessEqual(right - left, 848)
         self.assertEqual(poster._wrap('星夜\n月光', font, 848), ['星夜', '月光'])
         self.assertEqual(poster._wrap('Moonlight 星图', font, 848, 76), ['', 'Moonlight 星图'])
+        # 带小数点的金额数字不应在小数点处拆开换行。
+        amount_lines = poster._wrap('支付流水没错，错在订单详情页。修复后实付款从 128.00 元改为 108.00 元。', font, 896)
+        self.assertTrue(any('128.00' in line for line in amount_lines), amount_lines)
 
     def test_more_than_sixty_rounds_keep_last_reply(self):
         last = dict(_TOPIC, views=[{'name': '阿榆', 'text': '月亮刚刚升起。'}], conclusion='')
         png, runs = _drawn(dict(_SUMMARY, topics=[_TOPIC] * 64 + [last]))
         self.assertEqual([value for value, _, _ in runs if value.startswith('第 ')],
                          [f'第 {i} 轮' for i in range(1, 66)])
-        self.assertEqual([value for value, _, _ in runs[-2:]], ['阿榆：', '月亮刚刚升起。'])
+        self.assertEqual([value for value, _, _ in runs[-4:-2]], ['阿榆：', '月亮刚刚升起。'])
+        self.assertEqual(runs[-1][0], '共 65 轮 · 整理自选定对话')
         with Image.open(BytesIO(png)) as image:
             self.assertLessEqual(image.height, 64000)
             self.assertLess(runs[-1][1][3], image.height)
-            self.assertIn((20, 33, 61), _colors(image.crop(runs[-1][1])))
+            self.assertIn((54, 59, 71), _colors(image.crop(runs[-3][1])))
 
     def test_too_tall_raises_instead_of_truncating(self):
         # 每轮单独都可排版，合计仅发言就超过 64000 像素。
@@ -276,16 +316,18 @@ class PosterTests(unittest.TestCase):
         self.assertEqual(text.count(speaker + '：' + ''.join(body.split())), 15)
         with Image.open(BytesIO(png)) as image:
             self.assertGreater(image.height, 10000)
-            paper = Image.new('RGB', image.size, image.getpixel((0, 0)))
-            left, _, right, bottom = ImageChops.difference(image, paper).getbbox()
-            self.assertEqual((left, right), (44, 1037))
-            self.assertTrue(60 < image.height - bottom < 120)
+            # 扣除顶部 8px 满宽刊头色带后，正文内容严格对齐 56..1024 版心边界（getbbox 右界开区间）。
+            body_crop = image.crop((0, 12, image.width, image.height))
+            paper = Image.new('RGB', body_crop.size, body_crop.getpixel((0, 0)))
+            left, _, right, bottom = ImageChops.difference(body_crop, paper).getbbox()
+            self.assertEqual((left, right), (56, 1025))
+            self.assertTrue(30 < body_crop.height - bottom < 100)
             previous = None
             for value, box, _ in runs:
                 x, top, right, bottom = box
-                self.assertTrue(44 <= x < right <= 1036, value)
+                self.assertTrue(56 <= x < right <= 1024, value)
                 self.assertTrue(0 <= top < bottom < image.height, value)
                 if previous:
                     self.assertTrue(top >= previous[3] or x > previous[2], value)
-                    self.assertLess(top - previous[3], 200, value)
+                    self.assertLess(top - previous[3], 220, value)
                 previous = box
