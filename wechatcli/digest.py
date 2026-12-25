@@ -266,7 +266,7 @@ def _previous(state, account_id, chat):
                          (account_id, chat)).fetchone()
 
 
-def _generate(req, state, scope, name, previous, rows):
+def _generate(req, state, scope, name, previous, rows, progress):
     if not rows:
         return dict(status='empty', more=False, report=_report(previous))
     chat, limit = req['chat'], req['limit']
@@ -274,6 +274,8 @@ def _generate(req, state, scope, name, previous, rows):
     rows = rows[:limit]
     config = dict(req['config'], is_group=chat.endswith('@chatroom'))
     options = {'attachments': req['attachments']} if 'attachments' in req else {}
+    if progress:
+        options['progress'] = progress
     summary = digest_providers.summarize(config, _messages(rows, chat, name), **options)
     times = [r['create_time'] for r in rows]
     last = rows[-1]
@@ -286,12 +288,12 @@ def _generate(req, state, scope, name, previous, rows):
         dict(row, account=scope, chat=chat, sort_seq=last['sort_seq'],
              shard=last['shard'], local_id=last['local_id']))
     result = dict(status='created', more=more, report=_report(row))
-    if options:
+    if 'attachments' in req:
         result['images_sent'] = len(req['attachments'])
     return result
 
 
-def _live(req, directory, read):
+def _live(req, directory, read, progress):
     if read is None:
         from .digest_session import read
     op = req['op']
@@ -319,11 +321,11 @@ def _live(req, directory, read):
                          end=end, limit=req['limit']))
         if data['account']['id'] != key:
             raise LiveError('读取期间微信账号已变化，已停止生成。')
-        result = _generate(req, state, scope, data['name'], previous, data['rows'])
+        result = _generate(req, state, scope, data['name'], previous, data['rows'], progress)
         return dict(result, updated=data['updated'])
 
 
-def _run(req, directory, read):
+def _run(req, directory, read, progress):
     _require(isinstance(req, dict))
     op = req.get('op')
     if 'attachments' in req or 'images_confirmed' in req:
@@ -342,7 +344,7 @@ def _run(req, directory, read):
             decoded.append(raw)
         req = dict(req, attachments=decoded)
     if op == 'live_accounts':
-        return _live(req, directory, read)
+        return _live(req, directory, read, progress)
     if op == 'accounts':
         return _accounts(req.get('paths', []))
     _require(op in ('chats', 'generate', 'report'))
@@ -357,7 +359,7 @@ def _run(req, directory, read):
         _require(type(limit) is int and 1 <= limit <= MAX_MESSAGES and isinstance(req.get('config'), dict))
 
     if req.get('path') == LIVE_PATH:
-        return _live(req, directory, read)
+        return _live(req, directory, read, progress)
 
     # 生成时先验证来源，再锁定进度；调用服务前释放索引快照。
     scope, start, end = _scope(req)
@@ -377,18 +379,20 @@ def _run(req, directory, read):
             rows = _batch(index, chat, previous, limit, start, end)
             info = index.execute('SELECT chat_name FROM chat_state WHERE chat=?', (chat,)).fetchone()
             name = (info and info[0]) or (rows and rows[0]['chat_name']) or chat
-        return _generate(req, state, scope, name, previous, rows)
+        return _generate(req, state, scope, name, previous, rows, progress)
 
 
-def handle(request, *, progress_dir=None, read=None):
+def handle(request, *, progress_dir=None, read=None, progress=None):
     """处理一条请求，允许注入本地进度目录和已有的消息读取器。"""
     try:
-        return dict(ok=True, **_run(request, progress_dir, read))
+        return dict(ok=True, **_run(request, progress_dir, read, progress))
     except (_RequestError, LiveError) as exc:
         return dict(ok=False, error=str(exc))
     except digest_providers.ProviderError as exc:
         if str(exc) == '摘要服务请求超时。':
-            return dict(ok=False, error='摘要服务响应超时，请稍后重试或换用更快的模型。')
+            return dict(ok=False, error='等待首字超时，摘要服务在 180 秒内未返回正文。')
+        if str(exc) == '摘要服务流式响应意外中断。':
+            return dict(ok=False, error='摘要生成中断，请重试。')
         return dict(ok=False, error='摘要服务调用失败，请检查服务配置后重试。')
     except digest_poster.PosterError:
         return dict(ok=False, error='无法生成小报，请检查内容和中文字体。')
@@ -398,10 +402,34 @@ def handle(request, *, progress_dir=None, read=None):
         return dict(ok=False, error='处理失败，请检查输入后重试。')
 
 
+def _streaming(request):
+    return isinstance(request, dict) and request.get('op') == 'generate' and request.get('stream') is True
+
+
+def _stream(request, write):
+    # 进度仅发送数字，不转发模型原文。最后一行仍是完整的原有应答。
+    def send(item):
+        write((json.dumps(item, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii'))
+
+    def progress(batch, chars, seconds):
+        send(dict(progress=dict(batch=batch, chars=chars, seconds=seconds)))
+
+    send(handle(request, progress=progress))
+
+
 def main():
+    output = sys.stdout.buffer
+
+    def write(data):
+        output.write(data)
+        output.flush()
+
     with redirect_stdout(io.StringIO()):
         try:
-            response = handle(json.loads(sys.stdin.buffer.readline()))
+            request = json.loads(sys.stdin.buffer.readline())
+            if _streaming(request):
+                return _stream(request, write)
+            response = handle(request)
             line = json.dumps(response, separators=(',', ':'), allow_nan=False)
         except Exception:
             line = json.dumps(dict(ok=False, error='无法处理请求数据。'))
@@ -447,6 +475,13 @@ def serve(port=8756):
                 request = json.loads(self.rfile.read(length))
             except (ValueError, UnicodeDecodeError):
                 return self._reply(400, {'ok': False, 'error': '无法处理请求数据。'})
+            if _streaming(request):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/x-ndjson')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                with lock:
+                    return _stream(request, self.wfile.write)
             with lock:
                 response = handle(request)
             self._reply(200, response)

@@ -2,7 +2,7 @@ import { Buffer } from "buffer";
 import { writeFile } from "fs/promises";
 import { FileDialog } from "nsh/desktop";
 import { maxScreenshots } from "./screenshots";
-import { linked, request } from "./upstream";
+import { linked, request, type SummaryProgress } from "./upstream";
 export { linked };
 
 export type Account = { id: string; name: string; path: string };
@@ -127,9 +127,11 @@ export function generationBody(a: Account, chat: string, cfg: Settings, key: str
     ...(attachments.length ? { attachments, images_confirmed: true } : {}) };
 }
 
-export async function generate(...args: Parameters<typeof generationBody>) {
-  const result = await request<Result & { images_sent?: number }>(generationBody(...args), 900000);
-  const count = args[5]?.length ?? 0;
+export async function generate(a: Account, chat: string, cfg: Settings, key: string, now: number,
+                               attachments: string[], progress: (value: SummaryProgress) => void) {
+  const body = generationBody(a, chat, cfg, key, now, attachments);
+  const result = await request<Result & { images_sent?: number }>(body, progress);
+  const count = attachments.length;
   if (count && result.status === "created" && result.images_sent !== count) {
     throw new Error("未确认截图已送入总结，请更新小报服务。");
   }

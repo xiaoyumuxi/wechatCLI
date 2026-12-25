@@ -1,11 +1,14 @@
-"""仅用合成数据；在连接类边界拦截全部请求。"""
+"""仅用合成数据；使用连接类桩或本机回环服务。"""
 
 import base64
 import importlib.util
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
 import socket
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -40,6 +43,85 @@ SUMMARY = dict(overview=REPLY['overview'], topics=[dict(title=TOPIC['title'], fo
                views=[dict(name='云朵', text='说明晚间有空。')], conclusion='', time='12:30')])
 
 
+class StreamTimingTests(unittest.TestCase):
+    """真实回环套接字，缩短首字窗口来覆盖阻塞读取、心跳和分批。"""
+
+    def setUp(self):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                mode = body['model']
+                try:
+                    if mode == 'headers':
+                        time.sleep(1)
+                        return
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    write = self.wfile.write
+
+                    def delta(text):
+                        event = {'choices': [{'delta': {'content': text}}]}
+                        write(('data: ' + json.dumps(event, ensure_ascii=False) + '\r\n\r\n').encode())
+
+                    if mode == 'partial':
+                        write(b'data: {')
+                        time.sleep(1)
+                    elif mode == 'heartbeat':
+                        for _ in range(50):
+                            write(b': ping\n\ndata: ping\n\ndata:\n\ndata: {}\n\ndata: {"choices":[]}\n\n')
+                            write(b'data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"x"}}]}\n\n')
+                            delta('  \n')
+                            time.sleep(0.02)
+                    elif mode == 'broken':
+                        delta(TEXT)
+                    else:
+                        time.sleep(0.10)
+                        delta(TEXT[:3])
+                        time.sleep(0.45)
+                        delta(TEXT[3:])
+                        write(b'data: [DONE]\n\n')
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = 'http://127.0.0.1:%d/v1' % server.server_port
+        self.progress = []
+        self.assertEqual(dp._TIMEOUT, 180)
+
+    def run_stream(self, model, count=1):
+        with patch.object(dp, '_TIMEOUT', 0.3), patch.object(dp, '_BATCH_ROWS', 1):
+            return dp.summarize(dict(base_url=self.base, model=model), [ROW] * count,
+                                progress=lambda *args: self.progress.append(args))
+
+    def test_deadline_includes_headers_partial_event_and_heartbeats(self):
+        for mode in ('headers', 'partial', 'heartbeat'):
+            with self.subTest(mode=mode):
+                start = time.monotonic()
+                with self.assertRaisesRegex(dp.ProviderError, '超时'):
+                    self.run_stream(mode)
+                elapsed = time.monotonic() - start
+                self.assertGreaterEqual(elapsed, 0.29)
+                self.assertLess(elapsed, 0.8)
+                self.assertTrue(all(chars == 0 for _, chars, _ in self.progress))
+
+    def test_independent_batches_and_no_idle_timeout_after_first_text(self):
+        result = self.run_stream('slow', count=2)
+        self.assertEqual(result['topics'], SUMMARY['topics'] * 2)
+        for batch in [1, 2]:
+            self.assertEqual([chars for n, chars, _ in self.progress if n == batch], [0, 3, len(TEXT)])
+
+    def test_socket_eof_after_valid_json(self):
+        with self.assertRaisesRegex(dp.ProviderError, '中断'):
+            self.run_stream('broken')
+
+
 class ProviderTests(unittest.TestCase):
     def setUp(self):
         for name in ('HTTPConnection', 'HTTPSConnection'):
@@ -50,11 +132,26 @@ class ProviderTests(unittest.TestCase):
         self.response = self.conn.getresponse.return_value
         self.response.status = 200
 
-    def reply(self, obj):
-        self.response.read.return_value = json.dumps(obj).encode()
+    def reply(self, *frames):
+        raw = b''.join(b'data: ' + (frame if isinstance(frame, bytes) else json.dumps(frame).encode())
+                       + b'\n\n' for frame in frames)
+        self.stream(raw)
+
+    def stream(self, raw):
+        self.response.readline.side_effect = iter(raw.splitlines(keepends=True) + [b''])
 
     def openai(self, text):
-        self.reply({'choices': [{'message': {'content': text}}]})
+        self.reply({'choices': [{'delta': {'content': text}}]}, b'[DONE]')
+
+    def anthropic(self):
+        self.reply({'type': 'ping'},
+                   {'type': 'content_block_delta', 'delta': {'type': 'thinking_delta', 'thinking': '思考'}},
+                   {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': TEXT}},
+                   {'type': 'message_stop'})
+
+    def gemini(self):
+        self.reply({'candidates': [{'content': {'parts': [{'text': '思考', 'thought': True},
+                                                          {'text': TEXT}]}, 'finishReason': 'STOP'}]})
 
     def check_error(self, config=CONFIG, messages=None):
         with self.assertRaises(dp.ProviderError) as error:
@@ -96,9 +193,9 @@ class ProviderTests(unittest.TestCase):
     def test_local_without_key(self):
         conn = self.HTTPConnection.return_value
         conn.getresponse.return_value.status = 200
-        conn.getresponse.return_value.read.return_value = json.dumps(
-            {'choices': [{'message': {'content': TEXT}}]}).encode()
+        self.response = conn.getresponse.return_value
         for host in ('localhost', '127.0.0.2', '[::1]'):
+            self.openai(TEXT)
             cfg = {'base_url': 'http://' + host + ':8000/v1/'}
             self.assertEqual(dp.summarize(cfg, [ROW]), SUMMARY)
             self.assertNotIn('Authorization', conn.request.call_args.args[3])
@@ -113,11 +210,14 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual((method, path), ('POST', '/custom/v2/' + suffix))
         self.assertNotIn(b'mock-secret', raw)
         self.assertNotIn(b'private', raw)
+        self.assertEqual(headers['Accept'], 'text/event-stream')
+        self.conn.sock.settimeout.assert_called_once_with(None)
         body = json.loads(raw)
         if provider == 'gemini':
             prompt = body['systemInstruction']['parts'][0]['text']
             data = body['contents'][0]['parts'][0]['text']
         else:
+            self.assertIs(body['stream'], True)
             self.assertEqual(body['model'], 'trial')
             prompt = body['system'] if provider == 'anthropic' else body['messages'][0]['content']
             data = body['messages'][-1]['content']
@@ -135,14 +235,14 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(headers['Authorization'], 'Bearer mock-secret')
 
     def test_anthropic(self):
-        self.reply({'content': [{'type': 'thinking'}, {'type': 'text', 'text': TEXT}]})
+        self.anthropic()
         headers = self.call_provider('anthropic', 'messages')
         self.assertEqual(headers['x-api-key'], 'mock-secret')
         self.assertEqual(headers['anthropic-version'], '2023-06-01')
 
     def test_gemini(self):
-        self.reply({'candidates': [{'content': {'parts': [{'text': TEXT}]}}]})
-        headers = self.call_provider('gemini', 'models/trial:generateContent')
+        self.gemini()
+        headers = self.call_provider('gemini', 'models/trial:streamGenerateContent?alt=sse')
         self.assertEqual(headers['x-goog-api-key'], 'mock-secret')
 
     def assert_image(self, provider, part, original):
@@ -176,9 +276,11 @@ class ProviderTests(unittest.TestCase):
                 if provider == 'openai':
                     self.openai(TEXT)
                 elif provider == 'anthropic':
-                    self.reply({'content': [{'type': 'text', 'text': TEXT}]})
+                    self.anthropic()
                 else:
-                    self.reply({'candidates': [{'content': {'parts': [{'text': TEXT}]}}]})
+                    self.gemini()
+                frames = list(self.response.readline.side_effect)
+                self.response.readline.side_effect = iter(frames[:-1] * 2)
                 result = dp.summarize(dict(CONFIG, provider=provider), rows, attachments=images)
                 self.assertEqual([t['views'][0]['name'] for t in result['topics']], ['云朵', '小禾'])
                 self.assertEqual(self.conn.request.call_count, 2)
@@ -214,6 +316,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(dp.summarize(CONFIG, [ROW], attachments=[image]), SUMMARY)
         body = json.loads(self.conn.request.call_args.args[2])
         self.assert_image('openai', body['messages'][1]['content'][1], image)
+        self.openai(TEXT)
         self.assertEqual(dp.summarize(CONFIG, [ROW], attachments=None), SUMMARY)
         body = json.loads(self.conn.request.call_args.args[2])
         self.assertNotIn('截图', body['messages'][0]['content'])
@@ -243,7 +346,7 @@ class ProviderTests(unittest.TestCase):
                 with self.assertRaisesRegex(dp.ProviderError, '请求失败'):
                     dp.summarize(dict(CONFIG, provider=provider), [ROW], attachments=[screenshot()])
                 self.conn.request.assert_called_once()
-                self.response.read.assert_not_called()
+                self.response.readline.assert_not_called()
 
     def test_no_redirect_or_error_body(self):
         for status in (301, 307, 308, 401, 429, 500):
@@ -251,12 +354,12 @@ class ProviderTests(unittest.TestCase):
             self.conn.request.reset_mock()
             self.check_error()
             self.conn.request.assert_called_once()
-            self.response.read.assert_not_called()
+            self.response.readline.assert_not_called()
         self.assertEqual(self.HTTPSConnection.call_count, 6)
         self.HTTPConnection.assert_not_called()
 
     def test_timeout(self):
-        self.response.read.side_effect = socket.timeout('mock-secret 测试正文')
+        self.response.readline.side_effect = socket.timeout('mock-secret 测试正文')
         self.assertIn('超时', self.check_error())
         self.conn.close.assert_called_once()
 
@@ -265,14 +368,30 @@ class ProviderTests(unittest.TestCase):
         self.check_error()
 
     def test_response_limit(self):
-        self.response.read.return_value = b'x' * (1024 * 1024 + 1)
+        self.response.readline.return_value = b'x' * (1024 * 1024 + 1)
         self.assertIn('过长', self.check_error())
-        self.response.read.assert_called_once_with(1024 * 1024 + 1)
+        self.response.readline.assert_called_once_with(1024 * 1024 + 1)
 
     def test_invalid_envelope(self):
         for raw in (b'\xff', b'not json', b'{}', b'{"choices":[]}'):
-            self.response.read.return_value = raw
+            self.stream(raw)
             self.check_error()
+
+    def test_complete_json_without_terminal_or_with_failure_is_not_success(self):
+        openai = {'choices': [{'delta': {'content': TEXT}}]}
+        anthropic = {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': TEXT}}
+        gemini = {'candidates': [{'content': {'parts': [{'text': TEXT}]}}]}
+        for provider, frames in (
+                ('openai', [openai]), ('anthropic', [anthropic]), ('gemini', [gemini]),
+                ('openai', [openai, {'choices': [{'finish_reason': 'length'}]}, b'[DONE]']),
+                ('openai', [openai, {'error': {'message': '测试正文'}}, b'[DONE]']),
+                ('anthropic', [anthropic, {'type': 'error'}, {'type': 'message_stop'}]),
+                ('anthropic', [anthropic, {'type': 'message_delta', 'delta': {'stop_reason': 'max_tokens'}},
+                               {'type': 'message_stop'}]),
+                ('gemini', [gemini, {'candidates': [{'finishReason': 'MAX_TOKENS'}]}])):
+            with self.subTest(provider=provider):
+                self.reply(*frames)
+                self.check_error(dict(CONFIG, provider=provider))
 
     def test_invalid_summary(self):
         for text in ('', '测试正文', None, '[]', '{"headline":"一句话"}', '{}',
